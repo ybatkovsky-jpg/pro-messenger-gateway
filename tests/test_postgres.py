@@ -947,13 +947,16 @@ def bitrix_case(db):
         conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
         conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
     service=service_identity(db,t)
-    domain="edge.bitrix24.ru"
-    auth={"domain":domain,"client_endpoint":"https://"+domain+"/rest/","server_endpoint":"https://oauth.bitrix.info/rest/","member_id":"edge-member","access_token":secrets.token_urlsafe(32),"refresh_token":secrets.token_urlsafe(32),"application_token":secrets.token_urlsafe(32),"expires_in":"3600"}
+    suffix=uuid4().hex
+    domain=f"edge-{suffix}.bitrix24.ru"
+    member=f"edge-{suffix}"
+    code=f"app.edge.{suffix}"
+    auth={"domain":domain,"client_endpoint":"https://"+domain+"/rest/","server_endpoint":"https://oauth.bitrix.info/rest/","member_id":member,"access_token":secrets.token_urlsafe(32),"refresh_token":secrets.token_urlsafe(32),"application_token":secrets.token_urlsafe(32),"expires_in":"3600"}
     ring=Keyring({1:secrets.token_bytes(32)},1)
     def make(handler):
-        return BitrixClient(domain,"app.edge",secrets.token_urlsafe(32),httpx.MockTransport(handler),member_id="edge-member")
+        return BitrixClient(domain,code,secrets.token_urlsafe(32),httpx.MockTransport(handler),member_id=member)
     def verify(request):
-        return httpx.Response(200,json={"result":{"CODE":"app.edge"}})
+        return httpx.Response(200,json={"result":{"CODE":code}})
     with ConnectionPool(db[1],min_size=1,max_size=4) as pool:
         yield pool,t,foreign,owner,service,ring,auth,make,verify
 
