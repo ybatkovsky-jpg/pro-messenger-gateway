@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 14]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 15]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 14
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 15
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"015_failure.sql"
+    p=tmp_path/"016_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='015_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='016_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2199,3 +2199,55 @@ def test_crm_binding_request(db,delivery_case,kind,monkeypatch):
             for action in ("DELETE FROM ","TRUNCATE "):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                     conn.execute(action+table)
+
+
+@pytest.mark.parametrize("kind",["create","reuse","conflict","timeout","visibility","retry","uninstall","expiry"])
+def test_crm_sync_worker(db,delivery_case,kind):
+    import httpx,json
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import work_once
+    from backend.connectors.crm import CRMClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    def request():
+        return request_binding(pool,owner,t,i,account,conv,uuid4(),contact_fields={"name":"Actual"},entity_fields={"title":"Project"})
+    op,bid=request()
+    calls=[]
+    remote={}
+    def handler(req):
+        entity,action=req.url.path.split(".")[-2:]
+        data=json.loads(req.content)
+        calls.append((entity,action))
+        if action=="list":
+            key=data["filter"][1][2]
+            ids=[11,12] if kind=="conflict" else [11 if entity=="contact" else 22] if kind=="reuse" else [remote[key]] if key in remote else []
+            if kind=="retry":return httpx.Response(503)
+            return httpx.Response(200,json={"result":{"items":[{"id":x,"originatorId":"pro_gateway","originId":key} for x in ids]}})
+        if kind=="timeout":raise httpx.ReadTimeout("secret",request=req)
+        if kind=="expiry":
+            with psycopg.connect(db[0]) as conn:
+                conn.execute("UPDATE crm_operation SET lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,op))
+        if kind=="uninstall":
+            with psycopg.connect(db[0]) as conn:
+                conn.execute("UPDATE bitrix_installation SET status='uninstalled',uninstalled_at=now() WHERE tenant_id=%s AND id=%s",(t,i))
+        value=11 if entity=="contact" else 22
+        remote[data["fields"]["originId"]]=value
+        return httpx.Response(200,json={"result":{"id":value}})
+    client=CRMClient(auth["domain"],"test-token",("crm",),httpx.MockTransport(handler))
+    assert work_once(pool,service,t,i,client,visibility_verified=kind!="visibility")
+    expected={"create":"accepted","reuse":"accepted","conflict":"conflict","timeout":"uncertain","visibility":"uncertain","retry":"pending","uninstall":"processing","expiry":"processing"}[kind]
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(op,)).fetchone()[0]==expected
+        if kind in ("create","reuse"):
+            assert conn.execute("SELECT crm_entity_id FROM crm_binding WHERE id=%s",(bid,)).fetchone()[0]==22
+    if kind=="timeout":
+        request()
+        assert work_once(pool,service,t,i,client,visibility_verified=True)
+        assert calls.count(("contact","add"))==1
+    if kind=="reuse":assert all(action=="list" for _,action in calls)
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM crm_operation").fetchall()==[]
