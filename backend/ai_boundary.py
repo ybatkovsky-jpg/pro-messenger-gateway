@@ -1,5 +1,5 @@
 """Fail-closed mock boundary; never passes raw customer text to a provider."""
-from backend.ai_agent import AgentDenied
+from backend.ai_agent import AgentDenied,require_control
 from backend.auth import _authorized_transaction
 
 SAFE_DRAFT="Спасибо за обращение. Специалист уточнит детали."
@@ -24,6 +24,7 @@ def read_tool(pool,user,tenant,account,run,name,args):
             WHERE r.tenant_id=%s AND r.id=%s AND r.actor_id=%s AND r.account_id=%s AND r.status='running'
             AND r.deadline>clock_timestamp() AND a.active AND a.generation=r.generation FOR SHARE OF a""",(tenant,run,user,account)).fetchone()
         if not row:raise AgentDenied("run unavailable")
+        require_control(conn,tenant,account,row[0])
         if not conn.execute("""UPDATE ai_run SET tool_calls=tool_calls+1 WHERE tenant_id=%s AND id=%s
             AND status='running' AND deadline>clock_timestamp() AND tool_calls<6 RETURNING id""",(tenant,run)).fetchone():
             raise AgentDenied("tool budget exhausted")
