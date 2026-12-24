@@ -19,3 +19,18 @@ CREATE POLICY self_membership ON membership FOR SELECT TO gateway_runtime
  USING (user_id = NULLIF(current_setting('gateway.user_id',true),'')::uuid);
 GRANT SELECT ON app_user,membership TO gateway_runtime;
 REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON app_user,membership FROM gateway_runtime;
+
+CREATE TABLE membership_account (
+ tenant_id uuid NOT NULL,
+ user_id uuid NOT NULL,
+ account_id uuid NOT NULL,
+ PRIMARY KEY (tenant_id,user_id,account_id),
+ FOREIGN KEY (tenant_id,user_id) REFERENCES membership(tenant_id,user_id),
+ FOREIGN KEY (tenant_id,account_id) REFERENCES channel_account(tenant_id,id)
+);
+ALTER TABLE membership_account ENABLE ROW LEVEL SECURITY;
+ALTER TABLE membership_account FORCE ROW LEVEL SECURITY;
+CREATE POLICY self_assignment ON membership_account FOR SELECT TO gateway_runtime
+ USING (user_id=NULLIF(current_setting('gateway.user_id',true),'')::uuid);
+GRANT SELECT ON membership_account TO gateway_runtime;
+REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON membership_account FROM gateway_runtime;
