@@ -5,6 +5,12 @@ from backend.auth import _authorized_transaction,AccessDenied
 
 class AgentDenied(ValueError):pass
 
+
+def require_control(conn,tenant,account,conversation):
+    conn.execute("INSERT INTO ai_conversation_control(tenant_id,account_id,conversation_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",(tenant,account,conversation))
+    flags=conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s FOR UPDATE",(tenant,account,conversation)).fetchone()
+    if any(flags):raise AgentDenied("conversation blocked")
+
 def start_run(pool,user,tenant,account,conversation,request_key):
     user,tenant,account,conversation,request_key=map(lambda x:UUID(str(x)),(user,tenant,account,conversation,request_key))
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
@@ -12,6 +18,7 @@ def start_run(pool,user,tenant,account,conversation,request_key):
         row=conn.execute("""SELECT a.generation FROM channel_account a JOIN conversation c ON c.tenant_id=a.tenant_id AND c.account_id=a.id
             WHERE a.tenant_id=%s AND a.id=%s AND a.active AND c.id=%s FOR SHARE OF a""",(tenant,account,conversation)).fetchone()
         if not row:raise AccessDenied("conversation unavailable")
+        require_control(conn,tenant,account,conversation)
         conn.execute("SELECT pg_advisory_xact_lock(718202608,hashtext(%s))",(str(tenant),))
         old=conn.execute("SELECT id,actor_id,account_id,conversation_id FROM ai_run WHERE tenant_id=%s AND request_key=%s",(tenant,request_key)).fetchone()
         if old:
@@ -37,10 +44,11 @@ def mock_draft(pool,user,tenant,account,run,provider):
     if type(provider) is not MockProvider:raise AgentDenied("mock provider required")
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
         if not conn.execute("SELECT 1 FROM ai_policy WHERE tenant_id=%s AND enabled FOR SHARE",(tenant,)).fetchone():raise AgentDenied("agent disabled")
-        row=conn.execute("""SELECT r.id FROM ai_run r JOIN channel_account a ON a.tenant_id=r.tenant_id AND a.id=r.account_id
+        row=conn.execute("""SELECT r.conversation_id FROM ai_run r JOIN channel_account a ON a.tenant_id=r.tenant_id AND a.id=r.account_id
             WHERE r.tenant_id=%s AND r.id=%s AND r.account_id=%s AND r.actor_id=%s AND r.status='running'
             AND r.deadline>clock_timestamp() AND r.model_calls=0 AND a.active AND a.generation=r.generation FOR SHARE OF a""",(tenant,run,account,user)).fetchone()
         if not row:raise AgentDenied("run unavailable")
+        require_control(conn,tenant,account,row[0])
         changed=conn.execute("UPDATE ai_run SET model_calls=1,status='drafted' WHERE tenant_id=%s AND id=%s AND status='running' AND model_calls=0 AND deadline>clock_timestamp() RETURNING id",(tenant,run)).fetchone()
         if not changed:raise AgentDenied("run unavailable")
         from backend.ai_boundary import validate_output
