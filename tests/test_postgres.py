@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 8]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 9]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 8
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 9
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"009_failure.sql"
+    p=tmp_path/"010_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='009_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='010_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -1069,3 +1069,64 @@ def test_bitrix_exchange_mock():
         return httpx.Response(200,json={"access_token":"fake-access"})
     client=BitrixClient("edge.bitrix24.ru","app.edge","fake-secret",httpx.MockTransport(handler),member_id="edge-member")
     assert client.exchange("fake-code")=={"access_token":"fake-access"}
+
+
+def test_bitrix_open_lines(db,bitrix_case,caplog):
+    import httpx,json,logging
+    from backend.connectors.bitrix import install,BitrixError
+    from backend.connectors.bitrix_lines import bind_line,configure_line,list_lines
+    from backend.auth import AccessDenied
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    i=install(pool,owner,t,ring,make(verify),auth)
+    account=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','line-bot')",(t,account))
+    binding=bind_line(pool,owner,t,i,12,account)
+    assert bind_line(pool,owner,t,i,12,account)==binding
+    with pytest.raises(BitrixError):
+        bind_line(pool,owner,t,i,13,account)
+    calls=[]
+    connector="pro_gateway_"+account.hex
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        data=json.loads(request.content)
+        assert data["auth"]==auth["access_token"]
+        calls.append(method)
+        if method=="imopenlines.config.list.get":
+            result=[{"ID":"12"}]
+        elif method=="imconnector.register":
+            assert data["ID"]==connector
+            result={"result":True}
+        elif method=="imconnector.status":
+            result={"LINE":12,"CONNECTOR":connector,"STATUS":True,"CONFIGURED":True,"ERROR":False}
+        else:
+            assert data["LINE"]==12 and data["CONNECTOR"]==connector
+            result=True
+        return httpx.Response(200,json={"result":result})
+    client=make(handler)
+    args=(pool,owner,service,t,binding,ring,client,"https://gateway.example/settings",{"DATA_IMAGE":"data:image/svg+xml,%3Csvg%2F%3E"})
+    with caplog.at_level(logging.DEBUG):
+        assert list_lines(pool,owner,service,t,i,ring,client)==[{"ID":"12"}]
+        assert configure_line(*args)
+        assert configure_line(*args)
+    assert auth["access_token"] not in caplog.text
+    assert calls.count("imconnector.activate")==2
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(True,)
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_line").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_line SET active=false").rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_line(tenant_id,id,installation_id,line_id,connector_id,account_id) VALUES (%s,%s,%s,13,'other',%s)",(t,uuid4(),i,account))
+    with pytest.raises(AccessDenied):
+        configure_line(pool,service,service,t,binding,ring,client,args[-2],args[-1])
+    denied=make(lambda request:httpx.Response(403,json={"error":"insufficient_scope","error_description":auth["access_token"]}))
+    with pytest.raises(BitrixError,match="Bitrix REST failed"):
+        configure_line(*args[:6],denied,*args[7:])
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(False,)
+        conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s AND id=%s",(t,i))
+    before=len(calls)
+    with pytest.raises(BitrixError):
+        configure_line(*args)
+    assert len(calls)==before
