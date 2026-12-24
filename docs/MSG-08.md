@@ -45,3 +45,7 @@ f569fbc411438ed4c517dbcdcf3bc9309173e8d8 adds immutable human edits and latest-v
 
 ## Review API checkpoint
 35126c0 and 0670a4b share the transactional reactive reply primitive. e8209efb6995f941c683415c2adf9cb9e90b3942 adds authenticated account-scoped draft list and approve/reject/edit/handoff/opt-out JSON endpoints using existing session/Origin/CSRF checks. HTML review screen and endpoint regression remain OPEN. Draft UUID is the reply idempotency key; approval request key remains in review ledger. Last independently checked CI 51685732113 success at 540c6db; owner PG evidence 371/371 at 2211132. Two local PG runs on new HEAD pending. No merge/live/network provider.
+
+
+## Final owner acceptance — 2026-12-25
+Accepted mock-only HEAD d39b973dbb73d51604b0979f8ab5bca97936dc79; push CI 51687017374 and PR CI 51687025163 independently verified success; owner reports two local PostgreSQL 16 runs 372/372 each. PR #21 merged via 3d62098dabc632908c659578c87f376fd29d8994. Carryover mandatory MSG-09: HTTP edit/reject, revoke/stale-context/cross-tenant, tool control fence/audit controls, global/account kill switches, complete evidence; also runtime policy mutation privilege and HTML error handling. Mock-only acceptance is not production readiness. No real LLM, live calls or deployment. WA/live/prod/LLM HOLD.
