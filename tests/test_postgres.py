@@ -2309,3 +2309,38 @@ def test_crm_concurrent_intent(db,delivery_case):
     assert calls==["contact","deal"]
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(third,)).fetchone()[0]=="accepted"
+
+
+def test_crm_sync_populated_rls(db,delivery_case):
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import claim
+    from backend.auth import AccessDenied
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    op,bid=request_binding(pool,owner,t,i,account,conv,uuid4())
+    with pytest.raises(AccessDenied):claim(pool,owner,t,i)
+    tables=("crm_identity","crm_binding","crm_operation")
+    with tenant_transaction(pool,t) as conn:
+        for table in tables:
+            assert conn.execute("SELECT count(*) FROM "+table).fetchone()[0]==1
+            assert conn.execute("UPDATE "+table+" SET id=id").rowcount==1
+    for context in (None,foreign):
+        with pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",("" if context is None else str(context),))
+                for table in tables:
+                    assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+                    assert conn.execute("UPDATE "+table+" SET id=id WHERE tenant_id=%s",(t,)).rowcount==0
+                inserts=[
+                    ("INSERT INTO crm_identity(tenant_id,id,installation_id,account_id,external_subject_id,origin_key) VALUES (%s,%s,%s,%s,'999',%s)",(t,uuid4(),i,account,uuid4())),
+                    ("INSERT INTO crm_binding(tenant_id,id,installation_id,account_id,conversation_id,identity_id,origin_key) VALUES (%s,%s,%s,%s,%s,%s,%s)",(t,uuid4(),i,account,conv,uuid4(),uuid4())),
+                    ("INSERT INTO crm_operation(tenant_id,id,binding_id,request_key) VALUES (%s,%s,%s,%s)",(t,uuid4(),bid,uuid4()))]
+                for sql,args in inserts:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute(sql,args)
+                for table in tables:
+                    for action in ("DELETE FROM ","TRUNCATE "):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute(action+table)
