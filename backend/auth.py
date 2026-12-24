@@ -7,7 +7,7 @@ PERMISSIONS = {
     "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read","crm.request","crm.read"}),
     "operator": frozenset({"conversation.read","message.read","message.send","consent.read","crm.request","crm.read"}),
     "auditor": frozenset({"tenant.read","conversation.read","message.read","audit.read","consent.read","crm.read"}),
-    "service": frozenset({"queue.receive","queue.process","credential.read","audit.write","crm.read"}),
+    "service": frozenset({"queue.receive","queue.process","credential.read","audit.write","crm.read","crm.sync"}),
 }
 
 class AccessDenied(PermissionError):
