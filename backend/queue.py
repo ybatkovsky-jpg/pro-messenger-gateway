@@ -1,0 +1,91 @@
+"""Tenant-scoped queue primitives; callers must authenticate tenant before use."""
+import hashlib
+import json
+import random
+from uuid import uuid4
+from psycopg.types.json import Jsonb
+from backend.tenant import tenant_transaction
+
+MAX_ATTEMPTS = 5
+
+class PayloadConflict(ValueError):
+    pass
+
+def receive(pool, tenant, provider, key, payload):
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    with tenant_transaction(pool, tenant) as conn:
+        row = conn.execute("""INSERT INTO inbox_event(tenant_id,id,provider,event_key,payload,payload_hash)
+          VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,provider,event_key) DO NOTHING RETURNING id""",
+          (tenant,uuid4(),provider,key,Jsonb(payload),digest)).fetchone()
+        if row:
+            return row[0], True
+        row = conn.execute("SELECT id,payload_hash FROM inbox_event WHERE tenant_id=%s AND provider=%s AND event_key=%s",(tenant,provider,key)).fetchone()
+        if row[1] != digest:
+            raise PayloadConflict(key)
+        return row[0], False
+
+def materialize(pool, tenant, event, account, conversation, body, after_message=lambda: None):
+    with tenant_transaction(pool,tenant) as conn:
+        row = conn.execute("SELECT status FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
+        if not row or row[0] != "pending":
+            return None
+        message = uuid4()
+        conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body)
+          VALUES (%s,%s,%s,%s,'inbound',%s,%s)""",(tenant,account,conversation,message,str(event),body))
+        after_message()
+        conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,message))
+        conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
+        return message
+
+def claim(pool, tenant, lease_seconds=60):
+    if lease_seconds <= 0:
+        raise ValueError("positive lease required")
+    with tenant_transaction(pool,tenant) as conn:
+        # Expired external calls may have succeeded. Quarantine rather than blindly resend.
+        expired = conn.execute("""SELECT message_id,lease_token FROM outbox WHERE tenant_id=%s
+          AND status='processing' AND lease_expires_at<=clock_timestamp() FOR UPDATE SKIP LOCKED""",(tenant,)).fetchall()
+        for message,token in expired:
+            conn.execute("UPDATE delivery_attempt SET status='expired',finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",(tenant,message,token))
+            conn.execute("UPDATE outbox SET status='uncertain',lease_token=NULL,lease_expires_at=NULL,last_error='lease expired' WHERE tenant_id=%s AND message_id=%s",(tenant,message))
+        row = conn.execute("""SELECT message_id,attempts FROM outbox WHERE tenant_id=%s AND status='pending'
+          AND next_attempt_at<=clock_timestamp() AND attempts<%s ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,MAX_ATTEMPTS)).fetchone()
+        if not row:
+            return None
+        message,attempts=row
+        token=uuid4()
+        conn.execute("""UPDATE outbox SET status='processing',attempts=attempts+1,lease_token=%s,
+          lease_expires_at=clock_timestamp()+%s*interval '1 second' WHERE tenant_id=%s AND message_id=%s""",(token,lease_seconds,tenant,message))
+        conn.execute("INSERT INTO delivery_attempt(tenant_id,message_id,lease_token,attempt,status) VALUES (%s,%s,%s,%s,'processing')",(tenant,message,token,attempts+1))
+        return message,token,attempts+1
+
+def finish(pool,tenant,job,outcome,retry_after=0):
+    message,token,attempt=job
+    if outcome not in ("accepted","retry","failed","uncertain"):
+        raise ValueError("unknown outcome")
+    status=outcome
+    delay=0
+    if outcome=="retry":
+        status="failed" if attempt>=MAX_ATTEMPTS else "pending"
+        delay=max(retry_after,min(300,2**attempt+random.random()))
+    with tenant_transaction(pool,tenant) as conn:
+        row=conn.execute("""UPDATE outbox SET status=%s,lease_token=NULL,lease_expires_at=NULL,
+          next_attempt_at=clock_timestamp()+%s*interval '1 second',last_error=%s
+          WHERE tenant_id=%s AND message_id=%s AND lease_token=%s AND status='processing'
+          AND lease_expires_at>clock_timestamp() RETURNING message_id""",
+          (status,delay,None if outcome=="accepted" else outcome,tenant,message,token)).fetchone()
+        if not row:
+            return False
+        conn.execute("UPDATE delivery_attempt SET status=%s,finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",
+          ("failed" if status=="failed" else outcome,tenant,message,token))
+        return True
+
+def work_once(pool,tenant,sender):
+    job=claim(pool,tenant)
+    if not job:
+        return False
+    # claim transaction and pool checkout ended before external call.
+    try:
+        outcome,retry_after=sender(job[0])
+    except Exception:
+        outcome,retry_after="uncertain",0
+    return finish(pool,tenant,job,outcome,retry_after)
