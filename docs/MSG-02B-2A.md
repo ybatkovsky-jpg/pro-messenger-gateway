@@ -17,3 +17,7 @@ Credentials/audit/consent, real APIs, UI and production excluded. No merge befor
 
 ## Revision
 Public queue calls now require verified user and exact queue action; public tenant-only helper removed. Public read_messages, send_message, create_account use private authorized transaction. Operator requires membership_account assignment for account-specific actions. Assignment provisioning is admin/migration-only. Owner membership mutations and authentication middleware explicitly deferred to API stage. Earlier notes about missing public operation integration are superseded for these implemented operations. Raw SQL/GUCs remain trusted internal boundary, not a sandbox; direct SQL role enforcement is not claimed. Conversation read and tenant read public operations remain to be implemented; no arbitrary SQL exposed by public service functions. Expected 30 tests, actual CI pending.
+
+
+## Review correction — operator assignment
+The identities fixture now provisions operator membership_account for seeded[2]. membership_account RLS now requires both current gateway.user_id and current gateway.tenant_id. Added real-runtime-login test covering own assignment, other user's assignment in same tenant, and another tenant assignment; no-context pool checkout sees no rows. Expected full suite count is now 31 (30 existing + 1 new). Actual repeated PostgreSQL 16 runs and CI for this HEAD are pending; no acceptance claim.
