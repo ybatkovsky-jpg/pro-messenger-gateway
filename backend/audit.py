@@ -1,7 +1,7 @@
 from uuid import UUID,uuid4
 from backend.auth import _authorized_transaction
 
-ACTIONS=frozenset({"credential.store","credential.rotate","credential.read","queue.receive","queue.process","message.send","account.manage"})
+ACTIONS=frozenset({"credential.store","credential.rotate","credential.read","queue.receive","queue.process","message.send","account.manage","consent.grant","consent.revoke"})
 RESULTS=frozenset({"success","denied","failed"})
 
 def _validate(user,tenant,action,target_id,result,request_id):
