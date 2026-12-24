@@ -3033,6 +3033,11 @@ def test_ai_review_http(db,delivery_case):
         with TestClient(app,base_url="https://testserver") as client:
             assert client.get("/login").status_code==200
             assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            for name in ("__Host-gateway_session","__Host-gateway_csrf"):
+                cookie=next(c for c in client.cookies.jar if c.name==name)
+                assert cookie.secure and cookie.path=="/" and not cookie.domain_specified
+                assert cookie.get_nonstandard_attr("SameSite").lower()=="strict"
+                if name=="__Host-gateway_session":assert cookie.has_nonstandard_attr("HttpOnly")
             csrf=client.cookies.get("__Host-gateway_csrf")
             headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
             base="/ui/ai/"+str(account)+"/"
