@@ -47,7 +47,8 @@ def materialize(pool,user,tenant, event, account, conversation, body, after_mess
         _append(conn,user,tenant,"queue.process",message)
         return message
 
-def claim(pool,user,tenant, lease_seconds=60,*,telegram_only=False):
+def claim(pool,user,tenant, lease_seconds=60,*,telegram_only=False,max_only=False):
+    if telegram_only and max_only:raise ValueError('conflicting provider filters')
     if lease_seconds <= 0:
         raise ValueError("positive lease required")
     with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
@@ -59,7 +60,7 @@ def claim(pool,user,tenant, lease_seconds=60,*,telegram_only=False):
             conn.execute("UPDATE outbox SET status='uncertain',lease_token=NULL,lease_expires_at=NULL,last_error='lease expired' WHERE tenant_id=%s AND message_id=%s",(tenant,message))
             _append(conn,user,tenant,"queue.process",message)
         row = conn.execute("""SELECT message_id,attempts FROM outbox WHERE tenant_id=%s AND status='pending'
-          AND EXISTS (SELECT 1 FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id WHERE m.tenant_id=outbox.tenant_id AND m.id=outbox.message_id AND a.active) AND next_attempt_at<=clock_timestamp() AND attempts<%s AND (NOT %s OR EXISTS (SELECT 1 FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id WHERE m.tenant_id=outbox.tenant_id AND m.id=outbox.message_id AND m.direction='outbound' AND a.provider='telegram')) ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,MAX_ATTEMPTS,telegram_only)).fetchone()
+          AND EXISTS (SELECT 1 FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id WHERE m.tenant_id=outbox.tenant_id AND m.id=outbox.message_id AND a.active) AND next_attempt_at<=clock_timestamp() AND attempts<%s AND EXISTS (SELECT 1 FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id WHERE m.tenant_id=outbox.tenant_id AND m.id=outbox.message_id AND ((%s AND a.provider='max' AND m.direction='outbound') OR (NOT %s AND a.provider<>'max' AND (NOT %s OR (a.provider='telegram' AND m.direction='outbound'))))) ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,MAX_ATTEMPTS,max_only,max_only,telegram_only)).fetchone()
         if not row:
             return None
         message,attempts=row
