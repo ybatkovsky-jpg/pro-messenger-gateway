@@ -19,3 +19,22 @@ def test_cursor_scope(path):
 def test_invalid_limit(query):
     request=SimpleNamespace(query_params=QueryParams(query))
     with pytest.raises(ValueError):list_page(request,uuid4(),uuid4(),"owner","/ui/accounts")
+
+
+@pytest.mark.parametrize("kind",["audit","inbox","outbox","bitrix_delivery","bitrix_receipt","crm_operation","cleanup"])
+def test_chronological_cursor_scope(kind):
+    from backend.browser_ui import chronological_cursor
+    from datetime import datetime,timezone
+    user,tenant,key=uuid4(),uuid4(),uuid4()
+    stamp=datetime.now(timezone.utc)
+    scope="/ui/queues:"+kind
+    raw=stamp.isoformat()+"|"+str(key)
+    token=raw+"|"+cursor_signature(b"test",user,tenant,"owner",scope,raw)
+    assert chronological_cursor(token,b"test",user,tenant,"owner",scope)==(stamp,key)
+    with pytest.raises(ValueError):chronological_cursor(token,b"test",user,tenant,"owner",scope+"x")
+    with pytest.raises(ValueError):chronological_cursor(token,b"test",user,uuid4(),"owner",scope)
+
+def test_operator_cleanup_denied_before_database():
+    from backend.auth import AccessDenied
+    request=SimpleNamespace(query_params=QueryParams("kind=cleanup"))
+    with pytest.raises(AccessDenied):list_page(request,uuid4(),uuid4(),"operator","/ui/queues")
