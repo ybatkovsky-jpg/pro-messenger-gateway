@@ -18,10 +18,14 @@ for name in ("httpx","httpcore"):
 class BitrixError(ValueError):
     pass
 
+class InvalidGrant(BitrixError):
+    pass
+
 class BitrixClient:
-    def __init__(self,domain,client_id,client_secret,transport):
+    def __init__(self,domain,client_id,client_secret,transport,*,member_id=None):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.bitrix24\.(?:ru|com|de|eu|kz|by|ua)",domain):
             raise BitrixError("unsupported portal")
+        self.member_id=member_id
         self.domain=domain
         self.client_id=client_id
         self._secret=client_secret
@@ -32,9 +36,13 @@ class BitrixClient:
             with httpx.Client(transport=self._transport,timeout=10,follow_redirects=False,trust_env=False) as client:
                 response=client.post(url,data=data)
                 result=response.json()
+            if isinstance(result,dict) and result.get("error")=="invalid_grant":
+                raise InvalidGrant("reauthorization required")
             if response.status_code!=200 or not isinstance(result,dict) or result.get("error"):
                 raise BitrixError("Bitrix authorization failed")
             return result
+        except InvalidGrant:
+            raise
         except Exception:
             raise BitrixError("Bitrix authorization failed") from None
 
@@ -69,12 +77,16 @@ def install(pool,user,tenant,ring,client,auth):
     access,refresh,expiry=_tokens(auth)
     member=auth.get("member_id")
     application=auth.get("application_token")
+    if not client.member_id or member!=client.member_id:
+        raise BitrixError("unbound portal identity")
     if not isinstance(member,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",member) or not isinstance(application,str) or not 0<len(application)<=8192:
         raise BitrixError("invalid installation")
     if auth.get("domain")!=client.domain or auth.get("client_endpoint")!="https://"+client.domain+"/rest/" or auth.get("server_endpoint")!="https://oauth.bitrix.info/rest/":
         raise BitrixError("portal mismatch")
+    with _authorized_transaction(pool,user,tenant,"credential.manage"):
+        pass
+    client.verify(access)
     with _authorized_transaction(pool,user,tenant,"credential.manage") as conn:
-        client.verify(access)
         # Bind only to trusted configured tenant; global uniqueness rejects foreign portal reuse.
         row=conn.execute("SELECT id,member_id,client_id FROM bitrix_installation WHERE tenant_id=%s AND domain=%s FOR UPDATE",(tenant,client.domain)).fetchone()
         if row and (row[1]!=member or row[2]!=client.client_id):
@@ -83,24 +95,39 @@ def install(pool,user,tenant,ring,client,auth):
         v,n,c=_encrypt(ring,tenant,i,access,refresh,application)
         conn.execute("""INSERT INTO bitrix_installation(tenant_id,id,domain,member_id,status,client_id,expires_at,key_version,nonce,ciphertext)
             VALUES (%s,%s,%s,%s,'active',%s,%s,%s,%s,%s)
-            ON CONFLICT (tenant_id,id) DO UPDATE SET status='active',expires_at=EXCLUDED.expires_at,key_version=EXCLUDED.key_version,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext""",(tenant,i,client.domain,member,client.client_id,expiry,v,n,c))
+            ON CONFLICT (tenant_id,id) DO UPDATE SET status='active',refresh_reservation=NULL,expires_at=EXCLUDED.expires_at,key_version=EXCLUDED.key_version,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext""",(tenant,i,client.domain,member,client.client_id,expiry,v,n,c))
         _append(conn,user,tenant,"credential.store",i)
         return i
 
 def refresh_if_needed(pool,user,tenant,i,ring,client):
+    reservation=uuid4()
     with _authorized_transaction(pool,user,tenant,"credential.read") as conn:
-        row=conn.execute("SELECT domain,member_id,client_id,status,expires_at,key_version,nonce,ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,i)).fetchone()
-        if not row or row[0]!=client.domain or row[2]!=client.client_id or row[3]!='active':
+        row=conn.execute("SELECT domain,member_id,client_id,status,expires_at,key_version,nonce,ciphertext,refresh_reservation FROM bitrix_installation WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,i)).fetchone()
+        if not row or row[0]!=client.domain or row[2]!=client.client_id or row[1]!=client.member_id or row[3]!='active':
             raise BitrixError("installation unavailable")
-        if row[4]>datetime.now(timezone.utc)+timedelta(seconds=60):
+        if row[8] is not None or row[4]>datetime.now(timezone.utc)+timedelta(seconds=60):
             return False
-        old=json.loads(ring.decrypt(tenant,i,"bitrix24",*row[5:]))
+        old=json.loads(ring.decrypt(tenant,i,"bitrix24",*row[5:8]))
+        conn.execute("UPDATE bitrix_installation SET refresh_reservation=%s WHERE tenant_id=%s AND id=%s",(reservation,tenant,i))
+        _append(conn,user,tenant,"credential.read",i)
+    # No DB connection or lock is held during the provider call.
+    try:
         result=client.refresh(old["refresh_token"])
         access,refresh,expiry=_tokens(result)
         if result.get("member_id")!=row[1] or result.get("client_endpoint")!="https://"+client.domain+"/rest/":
             raise BitrixError("portal mismatch")
         v,n,c=_encrypt(ring,tenant,i,access,refresh,old["application_token"])
-        conn.execute("UPDATE bitrix_installation SET expires_at=%s,key_version=%s,nonce=%s,ciphertext=%s WHERE tenant_id=%s AND id=%s",(expiry,v,n,c,tenant,i))
+    except Exception:
+        # Even a timeout can mean the provider rotated the old token.
+        with _authorized_transaction(pool,user,tenant,"credential.read") as conn:
+            changed=conn.execute("UPDATE bitrix_installation SET status='reauthorize',refresh_reservation=NULL WHERE tenant_id=%s AND id=%s AND refresh_reservation=%s RETURNING id",(tenant,i,reservation)).fetchone()
+            if changed:
+                _append(conn,user,tenant,"credential.rotate",i,result="failed")
+        raise BitrixError("refresh failed; reauthorization may be required") from None
+    with _authorized_transaction(pool,user,tenant,"credential.read") as conn:
+        changed=conn.execute("UPDATE bitrix_installation SET expires_at=%s,key_version=%s,nonce=%s,ciphertext=%s,refresh_reservation=NULL WHERE tenant_id=%s AND id=%s AND refresh_reservation=%s AND status='active' RETURNING id",(expiry,v,n,c,tenant,i,reservation)).fetchone()
+        if not changed:
+            return False
         _append(conn,user,tenant,"credential.rotate",i)
         return True
 
@@ -117,10 +144,13 @@ async def install_endpoint(request:Request):
             raise HTTPException(413,"body too large")
         body.extend(chunk)
     try:
-        fields=parse_qs(body.decode(),strict_parsing=True,max_num_fields=100)
+        fields=parse_qs(body.decode(),strict_parsing=True,max_num_fields=100,keep_blank_values=True)
         if any(len(v)!=1 for v in fields.values()) or fields.get("event")!=["ONAPPINSTALL"]:
             raise BitrixError("invalid installation")
         auth={k[5:-1]:v[0] for k,v in fields.items() if k.startswith("auth[") and k.endswith("]")}
+        required={"domain","client_endpoint","server_endpoint","member_id","access_token","refresh_token","application_token","expires_in"}
+        if not required<=auth.keys() or auth.keys()-required-{"scope","status","expires","user_id"}:
+            raise BitrixError("invalid installation fields")
         await run_in_threadpool(install,*config,auth)
     except Exception:
         raise HTTPException(403,"installation rejected") from None
