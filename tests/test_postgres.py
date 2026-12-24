@@ -371,3 +371,23 @@ def test_public_account_scope(db,seeded,identities):
         assert send_message(pool,identities["operator"],a,account,chat,"allowed","scope-allowed")
         with pool.connection() as conn:
             assert conn.execute("SELECT * FROM membership_account").fetchall()==[]
+
+
+def test_membership_account_rls_scope(db,seeded,identities):
+    a,b,account,chat,msg=seeded
+    operator=identities["operator"]
+    foreign_user=identities["nonmember"]
+    foreign_account=uuid4()
+    with psycopg.connect(db[0]) as admin:
+        admin.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','foreign-tenant')",(b,foreign_account))
+        admin.execute("INSERT INTO membership_account VALUES (%s,%s,%s)",(b,foreign_user,foreign_account))
+        other_account=uuid4()
+        admin.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','other-account')",(a,other_account))
+        admin.execute("INSERT INTO membership_account VALUES (%s,%s,%s)",(a,foreign_user,other_account))
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        with _authorized_transaction(pool,operator,a,"message.read",account) as conn:
+            assert conn.execute("SELECT tenant_id,user_id,account_id FROM membership_account").fetchall()==[(a,operator,account)]
+        with _authorized_transaction(pool,foreign_user,b,"tenant.read") as conn:
+            assert conn.execute("SELECT tenant_id,user_id,account_id FROM membership_account").fetchall()==[(b,foreign_user,foreign_account)]
+        with pool.connection() as conn:
+            assert conn.execute("SELECT * FROM membership_account").fetchall()==[]
