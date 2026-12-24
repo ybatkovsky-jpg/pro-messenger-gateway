@@ -1776,3 +1776,51 @@ def test_reply_subscription_fence(db,reply_case,change):
             first.result(timeout=10)
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT active FROM bitrix_subscription").fetchone()==(False,)
+
+
+@pytest.mark.parametrize("kind",["get_error","bind_error","reconcile"])
+def test_reply_subscription_errors(db,reply_case,kind):
+    import httpx
+    from backend.connectors.bitrix_replies import subscribe,EVENT
+    from backend.connectors.bitrix import BitrixError
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    calls=[]
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        calls.append(method)
+        if kind=="get_error" or method=="event.bind":
+            return httpx.Response(400,json={"error":"ERROR_CORE"})
+        return httpx.Response(200,json={"result":[{"event":EVENT,"handler":url,"offline":0}] if kind=="reconcile" and "event.bind" in calls else []})
+    if kind=="reconcile":
+        assert subscribe(pool,owner,service,t,i,ring,make(handler),url)
+    else:
+        with pytest.raises(BitrixError):
+            subscribe(pool,owner,service,t,i,ring,make(handler),url)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT active,reservation FROM bitrix_subscription").fetchone()==(kind=="reconcile",None)
+    assert calls.count("event.bind")== (0 if kind=="get_error" else 1)
+
+def test_reply_rls_grants(db,reply_case):
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from urllib.parse import urlencode
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    with pool.connection() as conn:
+        for table in ("bitrix_subscription","bitrix_reply"):
+            assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+        assert conn.execute("SELECT count(*) FROM pg_class WHERE relname IN ('bitrix_subscription','bitrix_reply') AND relrowsecurity AND relforcerowsecurity").fetchone()[0]==2
+    with tenant_transaction(pool,foreign) as conn:
+        for table in ("bitrix_subscription","bitrix_reply"):
+            assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+        assert conn.execute("UPDATE bitrix_subscription SET active=false WHERE tenant_id=%s",(t,)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_subscription(tenant_id,installation_id,handler_url) VALUES (%s,%s,%s)",(t,i,url))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_reply VALUES (%s,%s,1,1,%s,%s)",(t,i,"a"*64,uuid4()))
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("UPDATE bitrix_subscription SET active=true WHERE tenant_id=%s",(t,)).rowcount==1
+        for statement in ("DELETE FROM bitrix_subscription","TRUNCATE bitrix_subscription","DELETE FROM bitrix_reply","TRUNCATE bitrix_reply","UPDATE bitrix_reply SET payload_hash='x'"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute(statement)
