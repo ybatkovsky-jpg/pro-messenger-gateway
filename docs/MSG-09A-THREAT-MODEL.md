@@ -1,0 +1,26 @@
+# MSG-09A initial threat model
+Baseline 16969c6; owner GO. OPEN, not a completed security audit.
+
+## Assets and boundaries
+| Boundary | Assets | Required controls |
+|---|---|---|
+| Internet to FastAPI webhook | provider identity, customer payload | authenticated installation resolution, bounded body, replay/conflict handling |
+| Browser to API | session, CSRF, tenant selector | exact Origin, secure cookies, role/account scope, proxy isolation |
+| Runtime to PostgreSQL | tenant data, membership, queues | forced RLS, composite FKs, least privilege, trusted GUC boundary |
+| Worker to provider | encrypted credentials, delivery identity | pinned endpoint, TLS, lease fencing, uncertain outcomes |
+| Human to AI review | draft, consent, approval identity | immutable versions, current context, explicit approval, atomic outbox |
+| Model to tools | untrusted output and context | strict allowlist, no network, budgets, control fences |
+| Operator to backup/host | keys, DB snapshots, service config | isolated access, encryption, recovery evidence |
+
+## Verified findings
+Reviewed backend/main.py, ai_agent.py, ai_boundary.py, ai_review.py on baseline.
+| ID | Provisional severity | Finding | Closure evidence | Status |
+|---|---|---|---|---|
+| SEC-09-01 | High | read_tool lacks conversation control check | PG opt-out/handoff denial and unchanged tool count | OPEN |
+| SEC-09-02 | High | model handoff only changes run status | durable control and subsequent run denial | OPEN |
+| SEC-09-03 | High | approval lacks conversation freshness check | stale inbound/context negative, concurrent serialization | OPEN |
+| SEC-09-04 | High | runtime UPDATE privilege on ai_policy | least privilege migration and direct SQL negative | OPEN |
+| SEC-09-05 | Medium | edit_draft checks literal backslash-x00 rather than NUL | validation negative | OPEN |
+
+## Unverified threat hypotheses
+Critical candidates: cross-tenant access, credential disclosure, unauthorized send. High candidates: forged webhook, session takeover, stale membership, duplicate delivery, proxy bypass, queue starvation, backup/key loss. Inspect migrations, connector code, auth/session and tests before assigning final severity. No closure inferred from previous green CI. Carryover 09B–09I remains mandatory. No live/prod/LLM/WA or merge.
