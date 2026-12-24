@@ -10,6 +10,12 @@ from backend.connectors.bitrix_lifecycle import router as lifecycle_router
 def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None,bitrix_uninstall_config=None,browser_config=None,telegram_setup_config=None):
     app=FastAPI(title="PRO Messenger Gateway",version="0.1.0")
     if browser_config is not None:
+        from urllib.parse import urlsplit
+        from starlette.middleware.trustedhost import TrustedHostMiddleware
+        origin=urlsplit(browser_config[2])
+        if origin.scheme!='https' or not origin.hostname or origin.username or origin.password or origin.path or origin.query or origin.fragment:
+            raise ValueError('invalid browser origin')
+        app.add_middleware(TrustedHostMiddleware,allowed_hosts=[origin.hostname],www_redirect=False)
         from backend.browser_ui import router as browser_router
         app.state.browser_config=browser_config
         app.include_router(browser_router)
