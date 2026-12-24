@@ -1592,7 +1592,7 @@ def test_bitrix_upgrade_backfill(tmp_path):
             for path in sorted(Path("migrations").glob("[0-9]*.sql")):
                 if path.name.startswith("010_"):
                     migration=path
-                elif not path.name.startswith("011_"):
+                elif int(path.name.split("_")[0])<10:
                     shutil.copyfile(path,tmp_path/path.name)
             assert migrate(dsn,tmp_path)==9
             t,account,conv,mid,other=[uuid4() for _ in range(5)]
@@ -1913,3 +1913,26 @@ def test_lifecycle_receipt(db,reply_case,kind,caplog):
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT status,attempts FROM bitrix_receipt").fetchall()==[({"success":"accepted","retry":"pending","failed":"failed","timeout":"uncertain","stale":"uncertain"}[kind],1)]
     assert auth["access_token"] not in caplog.text
+
+
+def test_lifecycle_rls(db,reply_case):
+    from backend.connectors.bitrix_lifecycle import authorized_disable
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    authorized_disable(pool,owner,t,i)
+    with pool.connection() as conn:
+        assert conn.execute("SELECT * FROM bitrix_cleanup").fetchall()==[]
+        assert conn.execute("SELECT * FROM bitrix_receipt").fetchall()==[]
+        assert conn.execute("SELECT count(*) FROM pg_class WHERE relname IN ('bitrix_cleanup','bitrix_receipt') AND relrowsecurity AND relforcerowsecurity").fetchone()[0]==2
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_cleanup").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_cleanup SET status='failed' WHERE tenant_id=%s",(t,)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_cleanup(tenant_id,installation_id,id,kind,target) VALUES (%s,%s,%s,'unbind','x')",(t,i,uuid4()))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_receipt(tenant_id,message_id) VALUES (%s,%s)",(t,uuid4()))
+    with tenant_transaction(pool,t) as conn:
+        for table in ("bitrix_cleanup","bitrix_receipt"):
+            for action in ("DELETE FROM ","TRUNCATE "):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                    conn.execute(action+table)
