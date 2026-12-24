@@ -54,3 +54,26 @@ async def webhook(opaque:str,request:Request):
     except (ValueError,TypeError,RecursionError):raise HTTPException(400,"invalid update") from None
     if result=="conflict":raise HTTPException(409,"update conflict")
     return {"status":result}
+
+
+def materialize_max(pool,user,tenant,event):
+    with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
+        row=conn.execute("""SELECT account_id FROM inbox_event WHERE tenant_id=%s AND id=%s AND provider='max' AND max_webhook AND status='pending'""",(tenant,event)).fetchone()
+        if not row:return None
+        account=row[0]
+        if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND provider='max' AND active FOR SHARE",(tenant,account)).fetchone():return None
+        row=conn.execute("""SELECT payload FROM inbox_event WHERE tenant_id=%s AND id=%s AND account_id=%s AND provider='max' AND max_webhook AND status='pending' FOR UPDATE""",(tenant,event,account)).fetchone()
+        if not row:return None
+        item=normalize(row[0],None)
+        if item is None:raise ValueError("invalid stored update")
+        _,provider_mid,sender,chat,sent,body=item
+        conv=conn.execute("""INSERT INTO conversation(tenant_id,account_id,id,external_chat_id)
+          VALUES (%s,%s,%s,%s) ON CONFLICT(tenant_id,account_id,external_chat_id) DO NOTHING RETURNING id""",(tenant,account,uuid4(),chat)).fetchone()
+        if not conv:
+            conv=conn.execute("SELECT id FROM conversation WHERE tenant_id=%s AND account_id=%s AND external_chat_id=%s",(tenant,account,chat)).fetchone()
+        mid=uuid4()
+        conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
+          VALUES (%s,%s,%s,%s,'inbound',%s,%s,%s,%s,%s)""",(tenant,account,conv[0],mid,str(event),body,provider_mid,sender,sent))
+        conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
+        _append(conn,user,tenant,"queue.process",mid)
+        return mid
