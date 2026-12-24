@@ -2543,3 +2543,28 @@ def test_browser_tenant_rotation_and_reset(db,delivery_case):
             conn.execute("UPDATE membership SET active=true WHERE tenant_id=%s AND user_id=%s",(t,owner))
             provision(conn,owner,name,"changed-test-password")
         with pytest.raises(AuthError):principal(browser,new)
+
+
+def test_audit_chronological_equal_timestamp(db,delivery_case):
+    from backend.browser_ui import list_page
+    from types import SimpleNamespace
+    from starlette.datastructures import QueryParams
+    case,_=delivery_case
+    pool,t,foreign,owner,*_=case
+    with psycopg.connect(db[0]) as conn:
+        for _ in range(7):
+            conn.execute("INSERT INTO audit_event(tenant_id,id,actor_id,action,target_id,result,request_id,created_at) VALUES (%s,%s,%s,'account.manage',%s,'success',%s,'2020-01-01T00:00:00Z')",(t,uuid4(),owner,uuid4(),uuid4()))
+        expected=[r[0] for r in conn.execute("SELECT id FROM audit_event WHERE tenant_id=%s ORDER BY created_at DESC,id DESC",(t,)).fetchall()]
+    app=SimpleNamespace(state=SimpleNamespace(browser_config=(None,pool,"https://test",b"test-pepper")))
+    cursor=None
+    seen=[]
+    while True:
+        params={"limit":"2"}
+        if cursor:params["cursor"]=cursor
+        request=SimpleNamespace(app=app,query_params=QueryParams(params))
+        items,cursor=list_page(request,owner,t,"owner","/ui/audit")
+        seen.extend(x["id"] for x in items)
+        if not cursor:break
+        assert len(seen)<=len(expected)
+        with pytest.raises(ValueError):list_page(SimpleNamespace(app=app,query_params=QueryParams({"cursor":cursor})),owner,foreign,"owner","/ui/audit")
+    assert seen==expected
