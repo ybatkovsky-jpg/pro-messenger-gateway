@@ -2607,3 +2607,29 @@ def test_telegram_account_setup(db,delivery_case):
         assert token.encode() not in bytes(row[2])
         assert ring.decrypt(t,account,"telegram",*row)==token.encode()
         assert conn.execute("SELECT octet_length(secret_hash) FROM telegram_installation WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()[0]==32
+
+
+def test_telegram_setup_denied_and_rollback(db,delivery_case,monkeypatch):
+    from backend import account_setup
+    from backend.credentials import Keyring
+    from backend.auth import AccessDenied
+    case,_=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    token="987654322:"+secrets.token_urlsafe(32)
+    key=uuid4()
+    pepper=secrets.token_bytes(32)
+    calls=[]
+    def verify(value):
+        calls.append(value)
+        return {"id":987654322,"is_bot":True}
+    with pytest.raises(AccessDenied):
+        account_setup.setup_telegram(pool,service,t,service,ring,verify,token,key,pepper)
+    assert not calls
+    def fail(*args,**kwargs):raise RuntimeError("injected audit failure")
+    monkeypatch.setattr(account_setup,"_append",fail)
+    with pytest.raises(RuntimeError):
+        account_setup.setup_telegram(pool,owner,t,service,ring,verify,token,key,pepper)
+    with psycopg.connect(db[0]) as conn:
+        assert not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND external_id='987654322'",(t,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM telegram_setup_request WHERE tenant_id=%s AND request_key=%s",(t,key)).fetchone()
