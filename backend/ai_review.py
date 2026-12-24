@@ -26,7 +26,7 @@ def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
         mid=None
         if decision=="approved":
             if not active or generation!=current or status!="drafted":raise AgentDenied("draft unavailable")
-            if not conn.execute("SELECT 1 FROM ai_policy WHERE tenant_id=%s AND enabled FOR SHARE",(tenant,)).fetchone():raise AgentDenied("agent disabled")
+            if not conn.execute("SELECT lock_ai_policy()").fetchone()[0]:raise AgentDenied("agent disabled")
             conn.execute("""INSERT INTO ai_conversation_control(tenant_id,account_id,conversation_id) VALUES (%s,%s,%s)
                 ON CONFLICT DO NOTHING""",(tenant,account,conversation))
             flags=conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s FOR UPDATE",(tenant,account,conversation)).fetchone()
