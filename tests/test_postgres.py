@@ -2466,11 +2466,16 @@ def test_browser_auth_grants_and_session(db,delivery_case):
         for table in ("login_credential","browser_session","login_throttle","auth_audit"):
             with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM "+table)
         with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM browser_memberships(%s)",(owner,))
-    # Test-only role switch via isolated database administrator.
-    def configure(conn):
-        conn.execute("SET ROLE gateway_browser_auth")
-        conn.commit()
-    with ConnectionPool(db[0],min_size=1,max_size=2,configure=configure) as browser:
+    with browser_login_pool(db) as browser:
+        with browser.connection() as conn:
+            current,session,superuser,bypass=conn.execute("SELECT current_user,session_user,rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user").fetchone()
+            assert current==session and current.startswith("gateway_browser_test_")
+            assert not superuser and not bypass
+            assert conn.execute("SELECT pg_has_role(current_user,'gateway_runtime','MEMBER')").fetchone()==(False,)
+            assert conn.execute("SELECT pg_has_role(current_user,'gateway_browser_auth','MEMBER')").fetchone()==(True,)
+            for table in ("membership","app_user","message","encrypted_credential"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM "+table)
+            assert conn.execute("SELECT * FROM browser_memberships(%s)",(service,)).fetchall()==[]
         token,csrf=anonymous(browser)
         new,newcsrf=login(browser,token,csrf,"owner-"+owner.hex,"long-test-password","127.0.0.1",b"test-pepper")
         assert new!=token and newcsrf!=csrf
@@ -2481,3 +2486,16 @@ def test_browser_auth_grants_and_session(db,delivery_case):
         with pytest.raises(AuthError):principal(browser,new)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT count(*) FROM auth_audit WHERE user_id=%s AND action IN ('login','logout')",(owner,)).fetchone()[0]==2
+
+
+@contextmanager
+def browser_login_pool(db):
+    name="gateway_browser_test_"+uuid4().hex
+    password=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0],autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_browser_auth").format(sql.Identifier(name),sql.Literal(password)))
+        try:
+            with ConnectionPool(make_conninfo(db[0],user=name,password=password),min_size=1,max_size=8) as pool:
+                yield pool
+        finally:
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
