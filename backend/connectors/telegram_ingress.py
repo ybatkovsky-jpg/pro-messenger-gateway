@@ -108,6 +108,9 @@ def _materialize_locked(conn,user,tenant,event,row):
         VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,external_chat_id) DO NOTHING RETURNING id""",(tenant,account,uuid4(),chat)).fetchone()
     if not conv:
         conv=conn.execute("SELECT id FROM conversation WHERE tenant_id=%s AND account_id=%s AND external_chat_id=%s",(tenant,account,chat)).fetchone()
+    chat_type=payload["message"]["chat"].get("type")
+    if chat_type in ("private","group","supergroup","channel"):
+        conn.execute("UPDATE conversation SET telegram_chat_type=%s WHERE tenant_id=%s AND account_id=%s AND id=%s AND telegram_chat_type IS NULL",(chat_type,tenant,account,conv[0]))
     mid=uuid4()
     conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
         VALUES (%s,%s,%s,%s,'inbound',%s,%s,%s,%s,%s)""",(tenant,account,conv[0],mid,str(event),body,provider_mid,sender,sent))
