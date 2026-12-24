@@ -383,6 +383,7 @@ def test_membership_account_rls_scope(db,seeded,identities):
         admin.execute("INSERT INTO membership_account VALUES (%s,%s,%s)",(b,foreign_user,foreign_account))
         other_account=uuid4()
         admin.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','other-account')",(a,other_account))
+        admin.execute("INSERT INTO membership VALUES (%s,%s,'operator',true)",(a,foreign_user))
         admin.execute("INSERT INTO membership_account VALUES (%s,%s,%s)",(a,foreign_user,other_account))
     with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
         with _authorized_transaction(pool,operator,a,"message.read",account) as conn:
