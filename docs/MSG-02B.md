@@ -1,0 +1,4 @@
+# MSG-02B-1 — WIP
+Migration 002 adds inbox, delivery attempts, outbox leases and RLS. Receive canonical JSON SHA256, conflict on changed payload; materialize atomically. Worker commits claim before fake sender, fences completion by token and expiry, retries explicit retry outcomes up to five attempts, honors Retry-After, quarantines ambiguous exceptions and expired leases. Expired external calls are not automatically taken over for resend: reconciliation or explicit safe requeue is required. Safe pre-send takeover protocol remains open for review. No real providers.
+Test contour: disposable PostgreSQL 16, TEST_DATABASE_URL test admin, python -m pytest -v twice. Existing migration count updated for 002. New-table full CRUD matrix and explicit successful sender / safe takeover tests remain required before acceptance. No claim of passing CI until verified.
+Excluded: auth, credentials, audit, consent, real APIs, UI. No production or merge before review.
