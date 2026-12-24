@@ -18,7 +18,7 @@ def read_tool(pool,user,tenant,account,run,name,args):
     if type(name) is not str or name not in TOOLS or type(args) is not dict or args:
         raise AgentDenied("tool denied")
     with _authorized_transaction(pool,user,tenant,"conversation.read",account) as conn:
-        if not conn.execute("SELECT 1 FROM ai_policy WHERE tenant_id=%s AND enabled FOR SHARE",(tenant,)).fetchone():
+        if not conn.execute("SELECT lock_ai_policy()").fetchone()[0]:
             raise AgentDenied("agent disabled")
         row=conn.execute("""SELECT r.conversation_id FROM ai_run r JOIN channel_account a ON a.tenant_id=r.tenant_id AND a.id=r.account_id
             WHERE r.tenant_id=%s AND r.id=%s AND r.actor_id=%s AND r.account_id=%s AND r.status='running'
