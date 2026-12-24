@@ -6,7 +6,7 @@ from uuid import UUID,uuid4
 from fastapi import APIRouter,Request,HTTPException
 from starlette.concurrency import run_in_threadpool
 from backend.queue import receive,PayloadConflict
-from backend.auth import _authorized_transaction
+from backend.auth import _authorized_transaction,AccessDenied
 from backend.audit import _append
 
 router=APIRouter()
@@ -53,6 +53,8 @@ def _ingest(pool,binding,payload):
         if normalized is None:
             return {"status":"ignored"}
         _,created=receive(pool,user,tenant,account,"telegram",normalized[0],payload,telegram_webhook=True)
+    except AccessDenied:
+        raise HTTPException(404,"installation not found") from None
     except PayloadConflict:
         raise HTTPException(409,"update conflict") from None
     except (ValueError,TypeError):
@@ -100,6 +102,7 @@ def process_pending_telegram(pool,user,tenant):
 
 def _materialize_locked(conn,user,tenant,event,row):
     account,payload=row
+    if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND active FOR SHARE",(tenant,account)).fetchone():return None
     normalized=_normalize(payload)
     if normalized is None:
         raise ValueError("invalid stored update")

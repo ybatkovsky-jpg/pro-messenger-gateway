@@ -72,3 +72,47 @@ def test_accessibility_static(monkeypatch):
     assert 'name="viewport"' in html
     css=client.get("/ui/style.css").text
     assert ':focus-visible' in css and 'max-width:100%' in css
+
+
+@pytest.mark.parametrize("route",["accounts/telegram","accounts/"+str(uuid4())+"/revoke","dialogs/"+str(uuid4())+"/messages","queues/outbox/"+str(uuid4())+"/replay-preview","queues/outbox/"+str(uuid4())+"/replay"])
+@pytest.mark.parametrize("prefix",["/ui/","/api/v1/ui/"])
+def test_mutations_reject_foreign_origin(route,prefix):
+    client=TestClient(create_app(browser_config=(None,None,"https://testserver",b"pepper")),base_url="https://testserver")
+    response=client.post(prefix+route,json={},headers={"Origin":"https://evil.example"})
+    assert response.status_code==403
+    if prefix.startswith("/api"):
+        assert response.json()["request_id"]==response.headers["X-Request-ID"]
+
+def test_mutation_duplicate_json():
+    client=TestClient(create_app(browser_config=(None,None,"https://testserver",b"pepper")),base_url="https://testserver")
+    response=client.post("/api/v1/ui/accounts/telegram",content='{"token":"a","token":"b","request_key":"x"}',headers={"Origin":"https://testserver","Content-Type":"application/json","X-CSRF-Token":"x"})
+    assert response.status_code==422
+
+
+def test_mutation_forms_escape_and_csrf():
+    account=uuid4()
+    response=page("Каналы",csrf="csrf-test",setup_form=True,request_key=uuid4(),revoke_accounts=[account],revoke_keys={account:uuid4()},reply_dialog=uuid4(),replay_disabled=True)
+    html=response.body.decode()
+    assert 'type="password"' in html
+    assert html.count('name="csrf" value="csrf-test"')==4
+    assert 'name="confirmation" value="revoke" required' in html
+    assert 'name="body" required maxlength="4096"' in html
+    assert "Повторная отправка недоступна" in html
+
+
+def test_trusted_host_boundary():
+    app=create_app(browser_config=(None,None,"https://testserver",b"pepper"))
+    client=TestClient(app,base_url="https://testserver")
+    assert client.get("/health").status_code==200
+    assert client.get("/health",headers={"Host":"evil.example","X-Forwarded-Host":"testserver"}).status_code==400
+
+def test_mutation_principal_passes_csrf(monkeypatch):
+    from backend.browser_ui import mutation_principal
+    from types import SimpleNamespace
+    user,tenant=uuid4(),uuid4()
+    def principal(pool,token,csrf=None):
+        assert token=="session" and csrf=="proof"
+        return user,tenant,{tenant:"owner"}
+    monkeypatch.setattr(auth,"principal",principal)
+    request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(browser_config=(None,None,"https://testserver",b"pepper"))),cookies={"__Host-gateway_session":"session"})
+    assert mutation_principal(request,"proof")== (user,tenant,"owner")

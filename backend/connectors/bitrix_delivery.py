@@ -12,6 +12,7 @@ def claim(pool,user,tenant,installation):
         row=conn.execute("""SELECT d.message_id,b.id,b.line_id,b.connector_id,m.inbound_sender_id,c.external_chat_id,m.inbound_sent_at,m.body
             FROM bitrix_delivery d JOIN message m ON m.tenant_id=d.tenant_id AND m.id=d.message_id
             JOIN conversation c ON c.tenant_id=m.tenant_id AND c.account_id=m.account_id AND c.id=m.conversation_id
+            JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id AND a.active
             JOIN bitrix_line b ON b.tenant_id=m.tenant_id AND b.account_id=m.account_id
             JOIN bitrix_installation i ON i.tenant_id=b.tenant_id AND i.id=b.installation_id
             WHERE d.tenant_id=%s AND i.id=%s AND i.status='active' AND b.enabled AND b.active
@@ -55,7 +56,8 @@ def finish(pool,user,tenant,message,lease,outcome,retry_after=0,*,route=None):
 def _route_valid(conn,tenant,message,lease,installation,binding,line,connector,nonce):
     return conn.execute("""SELECT 1 FROM bitrix_delivery d
         JOIN message m ON m.tenant_id=d.tenant_id AND m.id=d.message_id
-        JOIN bitrix_line b ON b.tenant_id=d.tenant_id AND b.id=d.binding_id AND b.account_id=m.account_id
+        JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id AND a.active
+            JOIN bitrix_line b ON b.tenant_id=d.tenant_id AND b.id=d.binding_id AND b.account_id=m.account_id
         JOIN bitrix_installation i ON i.tenant_id=b.tenant_id AND i.id=b.installation_id
         WHERE d.tenant_id=%s AND d.message_id=%s AND d.lease_token=%s AND d.status='processing'
         AND d.lease_expires_at>clock_timestamp() AND i.id=%s AND b.id=%s AND b.line_id=%s AND b.connector_id=%s
@@ -63,7 +65,7 @@ def _route_valid(conn,tenant,message,lease,installation,binding,line,connector,n
         AND i.status='active' AND i.refresh_reservation IS NULL AND i.nonce=%s AND i.expires_at>clock_timestamp()
         AND (SELECT count(*) FROM bitrix_line x JOIN bitrix_installation y ON y.tenant_id=x.tenant_id AND y.id=x.installation_id
              WHERE x.tenant_id=m.tenant_id AND x.account_id=m.account_id AND x.enabled AND x.active AND y.status='active')=1
-        FOR SHARE OF b,i""",(tenant,message,lease,installation,binding,line,connector,nonce)).fetchone() is not None
+        FOR SHARE OF a,b,i""",(tenant,message,lease,installation,binding,line,connector,nonce)).fetchone() is not None
 
 def work_once(pool,user,tenant,installation,ring,client):
     from backend.connectors.bitrix_lines import _token

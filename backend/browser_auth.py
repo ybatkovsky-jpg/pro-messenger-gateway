@@ -43,9 +43,9 @@ def _session(conn,token,csrf=None,lock=False):
 def _members(conn,user):
     return conn.execute("SELECT * FROM browser_memberships(%s)",(user,)).fetchall()
 
-def principal(pool,token):
+def principal(pool,token,csrf=None):
     with pool.connection() as conn,conn.transaction():
-        row=_session(conn,token,lock=True)
+        row=_session(conn,token,csrf,lock=True)
         if row[0] is None:raise AuthError("Требуется вход")
         members=dict(_members(conn,row[0]))
         if not members or (row[1] is not None and row[1] not in members):raise AuthError("Доступ запрещён")

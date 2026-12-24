@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 18]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 20]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 18
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 20
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"019_failure.sql"
+    p=tmp_path/"021_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='019_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='021_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2581,3 +2581,237 @@ def test_anonymous_cleanup(db):
         with psycopg.connect(db[0]) as conn:
             assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(old),)).fetchone()[0]==0
             assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(fresh),)).fetchone()[0]==1
+
+
+def test_telegram_account_setup(db,delivery_case):
+    from backend.account_setup import setup_telegram,SetupConflict
+    from backend.credentials import Keyring
+    case,_=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    token="987654321:"+secrets.token_urlsafe(32)
+    key=uuid4()
+    pepper=secrets.token_bytes(32)
+    calls=[]
+    def verify(value):
+        calls.append(value)
+        return {"id":987654321,"is_bot":True}
+    account,created=setup_telegram(pool,owner,t,service,ring,verify,token,key,pepper)
+    assert created
+    assert setup_telegram(pool,owner,t,service,ring,verify,token,key,pepper)==(account,False)
+    assert len(calls)==1
+    with pytest.raises(SetupConflict):
+        setup_telegram(pool,owner,t,service,ring,verify,token+"x",key,pepper)
+    with psycopg.connect(db[0]) as conn:
+        row=conn.execute("SELECT key_version,nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()
+        assert token.encode() not in bytes(row[2])
+        assert ring.decrypt(t,account,"telegram",*row)==token.encode()
+        assert conn.execute("SELECT octet_length(secret_hash) FROM telegram_installation WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()[0]==32
+
+
+def test_telegram_setup_denied_and_rollback(db,delivery_case,monkeypatch):
+    from backend import account_setup
+    from backend.credentials import Keyring
+    from backend.auth import AccessDenied
+    case,_=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    token="987654322:"+secrets.token_urlsafe(32)
+    key=uuid4()
+    pepper=secrets.token_bytes(32)
+    calls=[]
+    def verify(value):
+        calls.append(value)
+        return {"id":987654322,"is_bot":True}
+    with pytest.raises(AccessDenied):
+        account_setup.setup_telegram(pool,service,t,service,ring,verify,token,key,pepper)
+    assert not calls
+    def fail(*args,**kwargs):raise RuntimeError("injected audit failure")
+    monkeypatch.setattr(account_setup,"_append",fail)
+    with pytest.raises(RuntimeError):
+        account_setup.setup_telegram(pool,owner,t,service,ring,verify,token,key,pepper)
+    with psycopg.connect(db[0]) as conn:
+        assert not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND external_id='987654322'",(t,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM telegram_setup_request WHERE tenant_id=%s AND request_key=%s",(t,key)).fetchone()
+
+
+def test_local_account_revoke(db,delivery_case):
+    from backend.account_lifecycle import revoke_account
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    assert revoke_account(pool,owner,t,account,uuid4())
+    assert not revoke_account(pool,owner,t,account,uuid4())
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active,generation FROM channel_account WHERE tenant_id=%s AND id=%s",(t,account)).fetchone()==(False,2)
+
+
+def test_reactive_reply_idempotency(db,delivery_case):
+    from backend.auth import reactive_reply,ReplyConflict,AccessDenied
+    from backend.account_lifecycle import revoke_account
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conversation=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+    key=uuid4()
+    reply,created=reactive_reply(pool,owner,t,account,conversation,"reply",key)
+    assert created
+    assert reactive_reply(pool,owner,t,account,conversation,"reply",key)==(reply,False)
+    with pytest.raises(ReplyConflict):
+        reactive_reply(pool,owner,t,account,conversation,"different",key)
+    with pytest.raises(AccessDenied):
+        reactive_reply(pool,service,t,account,conversation,"reply",uuid4())
+    with pytest.raises(AccessDenied):
+        reactive_reply(pool,owner,t,account,uuid4(),"reply",uuid4())
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()[0]==1
+    revoke_account(pool,owner,t,account,uuid4())
+    with pytest.raises(AccessDenied):
+        reactive_reply(pool,owner,t,account,conversation,"reply",uuid4())
+
+
+def test_replay_fails_closed(db,delivery_case):
+    from backend.replay import preview,confirm,ReplayUnavailable
+    from backend.auth import AccessDenied
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    with pytest.raises(ReplayUnavailable):
+        preview(pool,owner,t,mid,"session")
+    with pytest.raises(ReplayUnavailable):
+        confirm(pool,owner,t,mid,"session","nonce",uuid4(),"retry")
+    with pytest.raises(AccessDenied):
+        preview(pool,service,t,mid,"session")
+
+
+def test_revoke_bitrix_delivery_and_reply(db,reply_case):
+    from backend.account_lifecycle import revoke_account
+    from backend.connectors.bitrix_delivery import claim
+    from fastapi.testclient import TestClient
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    job=claim(pool,service,t,i)
+    assert job is not None
+    assert revoke_account(pool,owner,t,account,uuid4())
+    assert claim(pool,service,t,i) is None
+    with TestClient(app) as tc:
+        assert tc.post("/bitrix/handler",data=fields).status_code==403
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,lease_token FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,job[0][0])).fetchone()==("uncertain",None)
+        assert conn.execute("SELECT count(*) FROM bitrix_reply WHERE tenant_id=%s",(t,)).fetchone()[0]==0
+
+def test_revoke_crm_pending(db,delivery_case):
+    from backend.account_lifecycle import revoke_account
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import work_once
+    from backend.connectors.crm import CRMClient
+    import httpx
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    op,_=request_binding(pool,owner,t,i,account,conv,uuid4(),contact_fields={"name":"Actual"},entity_fields={"title":"Project"})
+    assert revoke_account(pool,owner,t,account,uuid4())
+    client=CRMClient(auth["domain"],auth["access_token"],["crm"],httpx.MockTransport(lambda req:pytest.fail("revoked CRM HTTP")))
+    assert not work_once(pool,service,t,i,client)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,lease_token FROM crm_operation WHERE tenant_id=%s AND id=%s",(t,op)).fetchone()==("failed",None)
+
+
+def test_browser_concurrent_logout_switch(db,delivery_case):
+    from backend.browser_auth import anonymous,login,logout,switch,principal,AuthError
+    from backend.provision_browser import provision
+    from threading import Barrier
+    case,_=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    name="race-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        token,csrf=anonymous(browser)
+        token,csrf=login(browser,token,csrf,name,"long-test-password","127.0.0.1",secrets.token_bytes(32))
+        barrier=Barrier(2)
+        def run(action):
+            barrier.wait(timeout=10)
+            try:
+                action()
+                return True
+            except AuthError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            a=executor.submit(run,lambda:logout(browser,token,csrf))
+            b=executor.submit(run,lambda:switch(browser,token,csrf,t))
+            assert sorted([a.result(timeout=15),b.result(timeout=15)])==[False,True]
+        with pytest.raises(AuthError):principal(browser,token)
+
+def test_browser_throttle_concurrent_login(db):
+    from backend.browser_auth import anonymous,login,AuthError
+    from threading import Barrier
+    import hmac
+    name="missing-"+uuid4().hex
+    pepper=secrets.token_bytes(32)
+    with browser_login_pool(db) as browser:
+        sessions=[anonymous(browser) for _ in range(6)]
+        barrier=Barrier(6)
+        def attempt(pair):
+            barrier.wait(timeout=10)
+            try:login(browser,*pair,name,"invalid-password","127.0.0.1",pepper)
+            except AuthError as exc:return str(exc)
+            pytest.fail("unknown login accepted")
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            errors=list(executor.map(attempt,sessions))
+        assert sum("Слишком" in e for e in errors)==1
+        with psycopg.connect(db[0]) as conn:
+            bucket=hmac.digest(pepper,("login:"+name).encode(),"sha256")
+            assert conn.execute("SELECT failures FROM login_throttle WHERE bucket=%s",(bucket,)).fetchone()==(5,)
+
+
+def test_browser_resolver_catalog_contract(db):
+    with psycopg.connect(db[0]) as conn:
+        for signature in ("browser_memberships(uuid)","cleanup_anonymous_sessions()"):
+            row=conn.execute("""SELECT p.prosecdef,p.proconfig,r.rolname,
+                has_function_privilege('gateway_browser_auth',p.oid,'EXECUTE'),
+                has_function_privilege('gateway_runtime',p.oid,'EXECUTE'),
+                EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+                FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner WHERE p.oid=%s::regprocedure""",(signature,)).fetchone()
+            assert row[0] and any(x.replace(" ","")=="search_path=pg_catalog,public" for x in row[1])
+            assert row[2] not in ("gateway_browser_auth","gateway_runtime")
+            assert row[3:] == (True,False,False)
+
+
+@pytest.mark.parametrize("role,assigned", [("owner",False),("admin",False),("operator",True),("operator",False),("auditor",False),("service",False)])
+def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from fastapi.testclient import TestClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    actor=uuid4()
+    name="matrix-"+actor.hex
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO app_user(id,active) VALUES (%s,true)",(actor,))
+        conn.execute("INSERT INTO membership(tenant_id,user_id,role,active) VALUES (%s,%s,%s,true)",(t,actor,role))
+        if assigned:conn.execute("INSERT INTO membership_account(tenant_id,user_id,account_id) VALUES (%s,%s,%s)",(t,actor,account))
+        if role=="service":
+            with pytest.raises(ValueError):provision(conn,actor,name,"long-test-password")
+            return
+        provision(conn,actor,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":csrf},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            headers={"Origin":"https://testserver","X-CSRF-Token":client.cookies.get("__Host-gateway_csrf")}
+            def post(path,data):return client.post("/api/v1/ui/"+path,json=data,headers=headers)
+            allowed=role in ("owner","admin") or assigned
+            response=post("dialogs/"+str(conv)+"/messages",{"body":"matrix reply","request_key":str(uuid4())})
+            assert response.status_code==(202 if allowed else 403 if role=="auditor" else 404)
+            assert post("dialogs/"+str(uuid4())+"/messages",{"body":"foreign","request_key":str(uuid4())}).status_code==(403 if role=="auditor" else 404)
+            assert post("queues/outbox/"+str(mid)+"/replay-preview",{}).status_code==(409 if role in ("owner","admin") else 403)
+            assert post("queues/outbox/"+str(mid)+"/replay",{"confirmation":"invalid","request_key":str(uuid4()),"reason_code":"retry"}).status_code==(409 if role in ("owner","admin") else 403)
+            assert post("accounts/telegram",{"token":"invalid","request_key":str(uuid4())}).status_code==(503 if role in ("owner","admin") else 403)
+            assert post("accounts/"+str(account)+"/revoke",{"confirmation":"revoke","request_key":str(uuid4())}).status_code==(200 if role in ("owner","admin") else 403)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM message WHERE tenant_id=%s AND direction='outbound'",(t,)).fetchone()[0]==int(allowed)

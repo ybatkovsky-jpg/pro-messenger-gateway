@@ -23,7 +23,7 @@ def request_binding(pool,user,tenant,installation,account,conversation,request_k
         if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' FOR SHARE",(tenant,installation)).fetchone():
             raise AccessDenied("installation unavailable")
         row=conn.execute("""SELECT c.external_chat_id FROM conversation c JOIN channel_account a ON a.tenant_id=c.tenant_id AND a.id=c.account_id
-            WHERE c.tenant_id=%s AND c.account_id=%s AND c.id=%s AND c.telegram_chat_type='private' AND a.provider='telegram' FOR UPDATE OF c""",(tenant,account,conversation)).fetchone()
+            WHERE c.tenant_id=%s AND c.account_id=%s AND c.id=%s AND c.telegram_chat_type='private' AND a.provider='telegram' AND a.active FOR SHARE OF a FOR UPDATE OF c""",(tenant,account,conversation)).fetchone()
         if not row:
             raise AccessDenied("private conversation required")
         subject=row[0]
