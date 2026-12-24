@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Gateway secrets
+.env.*
+!.env.example
+*.session
+*.session-journal
+secrets/
+*.sqlite3
