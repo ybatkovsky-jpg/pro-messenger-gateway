@@ -5,6 +5,8 @@ CREATE TABLE bitrix_installation (
  member_id text NOT NULL UNIQUE,
  status text NOT NULL CHECK (status IN ('active','reauthorize')),
  client_id text NOT NULL,
+ refresh_reservation uuid,
+ CHECK (refresh_reservation IS NULL OR status='active'),
  expires_at timestamptz NOT NULL,
  key_version integer NOT NULL CHECK (key_version>0),
  nonce bytea NOT NULL CHECK (octet_length(nonce)=12),
