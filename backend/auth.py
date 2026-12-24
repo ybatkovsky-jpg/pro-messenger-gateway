@@ -3,11 +3,11 @@ from contextlib import contextmanager
 from uuid import UUID
 
 PERMISSIONS = {
-    "owner": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage"}),
-    "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage"}),
+    "owner": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write"}),
+    "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write"}),
     "operator": frozenset({"conversation.read","message.read","message.send"}),
-    "auditor": frozenset({"tenant.read","conversation.read","message.read"}),
-    "service": frozenset({"queue.receive","queue.process"}),
+    "auditor": frozenset({"tenant.read","conversation.read","message.read","audit.read"}),
+    "service": frozenset({"queue.receive","queue.process","credential.read","audit.write"}),
 }
 
 class AccessDenied(PermissionError):
