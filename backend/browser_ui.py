@@ -28,7 +28,7 @@ TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="
 {% if replay_disabled %}<p>Повторная отправка недоступна без подтверждения отсутствия доставки.</p>{% endif %}
 {% if next_url %}<p><a href="{{ next_url }}">Следующая страница</a></p>{% endif %}<form method="post" action="/session/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Выйти</button></form>{% endif %}
 </main></body></html>""")
-LINKS=[("/ui","Обзор"),("/ui/tenants","Организации"),("/ui/accounts","Каналы Telegram"),("/ui/dialogs","Диалоги"),("/ui/queues","Очереди и доставка"),("/ui/audit","Журнал аудита")]
+LINKS=[("/ui","Обзор"),("/ui/tenants","Организации"),("/ui/accounts","Каналы Telegram"),("/ui/ai","Черновики ИИ"),("/ui/dialogs","Диалоги"),("/ui/queues","Очереди и доставка"),("/ui/audit","Журнал аудита")]
 def secure(response):
     response.headers.setdefault("X-Request-ID",str(uuid4()))
     response.headers.update({"Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"})
@@ -403,3 +403,82 @@ async def mutate(request:Request,object_id:str=None,kind:str=None):
     except (SetupConflict,ReplyConflict,ReplayUnavailable):return error(409,"conflict","Операция недоступна или конфликт запроса")
     except (ValueError,SetupError):return error(422,"invalid","Недействительные данные")
     except (DatabaseError,PoolTimeout):return error(503,"unavailable","Сервис недоступен")
+
+
+@router.get("/api/v1/ui/ai/{account_id}/drafts")
+def ai_drafts(request:Request,account_id:str):
+    try:
+        user,tenant,members=auth.principal(config(request)[0],request.cookies.get(COOKIE))
+        if tenant is None:raise AccessDenied()
+        account=UUID(account_id)
+        with _authorized_transaction(config(request)[1],user,tenant,"message.read",account) as conn:
+            rows=conn.execute("""SELECT d.id,d.version,d.body,d.body_hash,r.conversation_id,v.decision
+                FROM ai_draft d JOIN ai_run r ON r.tenant_id=d.tenant_id AND r.id=d.run_id
+                LEFT JOIN ai_review v ON v.tenant_id=d.tenant_id AND v.draft_id=d.id
+                WHERE d.tenant_id=%s AND r.account_id=%s ORDER BY d.created_at DESC,d.id LIMIT 100""",(tenant,account)).fetchall()
+        return api_response({"items":[dict(zip(("id","version","body","body_hash","conversation_id","decision"),row)) for row in rows]})
+    except auth.AuthError:return api_response(status=401,code="unauthenticated",message="Требуется вход")
+    except AccessDenied:return api_response(status=403,code="forbidden",message="Недостаточно прав")
+    except ValueError:return api_response(status=422,code="invalid",message="Недействительные данные")
+    except (DatabaseError,PoolTimeout):return api_response(status=503,code="unavailable",message="Сервис недоступен")
+
+@router.post("/ui/ai/{account_id}/{object_id}/{operation}")
+@router.post("/api/v1/ui/ai/{account_id}/{object_id}/{operation}")
+async def ai_mutate(request:Request,account_id:str,object_id:str,operation:str):
+    from backend.ai_review import review,edit_draft,set_control
+    from backend.ai_agent import AgentDenied
+    keys={"approve":("body_hash","request_key"),"reject":("body_hash","request_key"),"edit":("body",),"handoff":("enabled",),"opt-out":("enabled",)}
+    is_json=request.url.path.startswith("/api/")
+    if operation not in keys:return api_response(status=404,code="not_found",message="Операция не найдена")
+    try:
+        data,csrf=await mutation_data(request,keys[operation],is_json)
+        user,tenant,role=await run_in_threadpool(mutation_principal,request,csrf)
+        if role not in ("owner","admin","operator"):raise AccessDenied()
+        pool=config(request)[1]
+        account,obj=UUID(account_id),UUID(object_id)
+        if operation in ("approve","reject"):
+            mid,created=await run_in_threadpool(review,pool,user,tenant,account,obj,data["body_hash"],UUID(data["request_key"]),"approved" if operation=="approve" else "rejected")
+            return api_response({"message_id":mid,"created":created}) if is_json else secure(RedirectResponse("/ui/ai?account="+str(account),303))
+        if operation=="edit":
+            draft,digest=await run_in_threadpool(edit_draft,pool,user,tenant,account,obj,data["body"])
+            return api_response({"id":draft,"body_hash":digest},status=201) if is_json else secure(RedirectResponse("/ui/ai?account="+str(account),303))
+        if data["enabled"] not in ("true","false"):raise ValueError()
+        await run_in_threadpool(set_control,pool,user,tenant,account,obj,**{("handoff" if operation=="handoff" else "opt_out"):data["enabled"]=="true"})
+        return api_response({"updated":True}) if is_json else secure(RedirectResponse("/ui/ai?account="+str(account),303))
+    except (auth.AuthError,AccessDenied):return api_response(status=403,code="forbidden",message="Недостаточно прав")
+    except AgentDenied:return api_response(status=409,code="conflict",message="Операция недоступна")
+    except ValueError:return api_response(status=422,code="invalid",message="Недействительные данные")
+    except (DatabaseError,PoolTimeout):return api_response(status=503,code="unavailable",message="Сервис недоступен")
+
+
+AI_TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Черновики ИИ</title><link rel="stylesheet" href="/ui/style.css"></head><body><main><h1>Черновики ИИ</h1><a href="/ui">Обзор</a><p>Ответ отправляется только после явного одобрения сотрудником.</p>
+<form method="get" action="/ui/ai"><label>Канал <select name="account" required>{% for a in accounts %}<option value="{{ a }}" {% if a==account %}selected{% endif %}>{{ a }}</option>{% endfor %}</select></label><button>Показать</button></form>
+{% for d in drafts %}<article><h2>Версия {{ d.version }}</h2><p>{{ d.body }}</p><p>Диалог: {{ d.conversation }}</p><p>{{ d.decision or "Ожидает проверки" }}</p>
+{% if writable and not d.decision %}{% for op,label in [("approve","Одобрить и отправить"),("reject","Отклонить")] %}<form method="post" action="/ui/ai/{{ account }}/{{ d.id }}/{{ op }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="body_hash" value="{{ d.digest }}"><input type="hidden" name="request_key" value="{{ d.keys[op] }}"><button>{{ label }}</button></form>{% endfor %}
+<form method="post" action="/ui/ai/{{ account }}/{{ d.id }}/edit"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Новая версия <textarea name="body" required maxlength="4096">{{ d.body }}</textarea></label><button>Сохранить без отправки</button></form>{% endif %}
+{% if writable %}{% for op,label in [("handoff","Передача сотруднику"),("opt-out","Блокировка ИИ")] %}<form method="post" action="/ui/ai/{{ account }}/{{ d.conversation }}/{{ op }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>{{ label }} <select name="enabled"><option value="true">Включить</option><option value="false">Выключить</option></select></label><button>Применить</button></form>{% endfor %}{% endif %}</article>{% else %}<p>Нет черновиков.</p>{% endfor %}</main></body></html>""")
+
+@router.get("/ui/ai")
+def ai_page(request:Request):
+    try:
+        user,tenant,members=auth.principal(config(request)[0],request.cookies.get(COOKIE))
+        if tenant is None:return secure(RedirectResponse("/ui/tenants",303))
+        role=members.get(tenant)
+        accounts=[row[0] for row in read_rows(config(request)[1],user,tenant,role,"/ui/accounts")]
+        raw=request.query_params.get("account")
+        account=UUID(raw) if raw else (accounts[0] if accounts else None)
+        drafts=[]
+        if account is not None:
+            with _authorized_transaction(config(request)[1],user,tenant,"message.read",account) as conn:
+                rows=conn.execute("""SELECT d.id,d.version,d.body,d.body_hash,r.conversation_id,v.decision
+                    FROM ai_draft d JOIN ai_run r ON r.tenant_id=d.tenant_id AND r.id=d.run_id
+                    LEFT JOIN ai_review v ON v.tenant_id=d.tenant_id AND v.draft_id=d.id
+                    WHERE d.tenant_id=%s AND r.account_id=%s AND NOT EXISTS
+                    (SELECT 1 FROM ai_draft n WHERE n.tenant_id=d.tenant_id AND n.run_id=d.run_id AND n.version>d.version)
+                    ORDER BY d.created_at DESC,d.id LIMIT 100""",(tenant,account)).fetchall()
+                drafts=[dict(zip(("id","version","body","digest","conversation","decision"),row),keys={"approve":uuid4(),"reject":uuid4()}) for row in rows]
+        return secure(HTMLResponse(AI_TEMPLATE.render(accounts=accounts,account=account,drafts=drafts,writable=role in ("owner","admin","operator"),csrf=request.cookies.get(CSRF,""))))
+    except auth.AuthError:return secure(RedirectResponse("/login",303))
+    except AccessDenied:return page("Доступ запрещён",403,error="Недостаточно прав")
+    except ValueError:return page("Ошибка",422,error="Недействительные данные")
+    except (DatabaseError,PoolTimeout):return page("Сервис недоступен",503,error="Повторите позже")

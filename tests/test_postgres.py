@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 22]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 24]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 22
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 24
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"023_failure.sql"
+    p=tmp_path/"025_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='023_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='025_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2945,3 +2945,105 @@ def test_max_concurrent_claim_finish(db):
             assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
             assert conn.execute("SELECT count(*) FROM delivery_attempt WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
             assert conn.execute("SELECT sum(attempts) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(len(jobs),)
+
+
+def test_ai_budget_draft_only(db):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'AI test')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','123')",(t,account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,account,chat))
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
+        key=uuid4()
+        run,created=start_run(pool,owner,t,account,chat,key)
+        assert created
+        assert start_run(pool,owner,t,account,chat,key)==(run,False)
+        with pytest.raises(AgentDenied):start_run(pool,owner,t,account,chat,uuid4())
+        for _ in range(6):
+            assert read_tool(pool,owner,t,account,run,"current_conversation",{})=={"message_count":0}
+        with pytest.raises(AgentDenied):read_tool(pool,owner,t,account,run,"current_conversation",{})
+        assert mock_draft(pool,owner,t,account,run,MockProvider())
+        with pytest.raises(AgentDenied):mock_draft(pool,owner,t,account,run,MockProvider())
+        for _ in range(10):
+            rid,_=start_run(pool,owner,t,account,chat,uuid4())
+            mock_draft(pool,owner,t,account,rid,MockProvider())
+        with pytest.raises(AgentDenied):start_run(pool,owner,t,account,chat,uuid4())
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT reserved_tokens FROM ai_daily_budget WHERE tenant_id=%s",(t,)).fetchone()==(99000,)
+            assert conn.execute("SELECT count(*) FROM ai_draft WHERE tenant_id=%s",(t,)).fetchone()==(11,)
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+
+        from backend.ai_review import review
+        with tenant_transaction(pool,t) as conn:
+            draft,digest=conn.execute("SELECT id,body_hash FROM ai_draft WHERE tenant_id=%s LIMIT 1",(t,)).fetchone()
+        approval=uuid4()
+        with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,"0"*64,approval,"approved")
+        mid,created=review(pool,owner,t,account,draft,digest,approval,"approved")
+        assert created and mid
+        assert review(pool,owner,t,account,draft,digest,approval,"approved")== (mid,False)
+        with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,approval,"rejected")
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+
+        from backend.ai_review import edit_draft,set_control
+        with tenant_transaction(pool,t) as conn:
+            draft,digest=conn.execute("""SELECT d.id,d.body_hash FROM ai_draft d LEFT JOIN ai_review v ON v.tenant_id=d.tenant_id AND v.draft_id=d.id WHERE d.tenant_id=%s AND v.draft_id IS NULL LIMIT 1""",(t,)).fetchone()
+        new,new_digest=edit_draft(pool,owner,t,account,draft,"Edited human reply")
+        with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+        for flag in ("opt_out","handoff"):
+            set_control(pool,owner,t,account,chat,**{flag:True})
+            with pytest.raises(AgentDenied):review(pool,owner,t,account,new,new_digest,uuid4(),"approved")
+            set_control(pool,owner,t,account,chat,**{flag:False})
+        assert review(pool,owner,t,account,new,new_digest,uuid4(),"approved")[1]
+        with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,new,"Another edit")
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(2,)
+
+
+def test_ai_review_http(db,delivery_case):
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from fastapi.testclient import TestClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    name="ai-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        provision(conn,owner,name,"long-test-password")
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
+            base="/ui/ai/"+str(account)+"/"
+            assert client.get("/ui/ai?account="+str(account)).status_code==200
+            assert str(draft) in client.get("/ui/ai?account="+str(account)).text
+            data={"body_hash":digest,"request_key":str(uuid4())}
+            path=base+str(draft)+"/approve"
+            assert client.post(path,data={**data,"csrf":csrf},headers={"Origin":"https://evil.invalid"}).status_code==403
+            assert client.post(path,data={**data,"csrf":"wrong"},headers=headers).status_code==403
+            for op in ("handoff","opt-out"):
+                assert client.post(base+str(conv)+"/"+op,data={"enabled":"true","csrf":csrf},headers=headers,follow_redirects=False).status_code==303
+                assert client.post(path,data={**data,"csrf":csrf},headers=headers).status_code==409
+                assert client.post(base+str(conv)+"/"+op,data={"enabled":"false","csrf":csrf},headers=headers,follow_redirects=False).status_code==303
+            with tenant_transaction(pool,t) as conn:
+                assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before
+            assert client.post(path,data={**data,"csrf":csrf},headers=headers,follow_redirects=False).status_code==303
+            assert client.post("/api/v1"+path,json=data,headers=headers).status_code==200
+            assert client.post("/api/v1"+base+str(draft)+"/reject",json=data,headers=headers).status_code==409
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+1
