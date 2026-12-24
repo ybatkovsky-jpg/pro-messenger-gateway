@@ -14,3 +14,8 @@ JSON prefix /api/v1/ui. POST /accounts/telegram {token,request_key}; POST /accou
 
 ## Gates
 One staged draft PR by default; split only with owner agreement. Each stage commits implementation and tests, verifies CI before acceptance. No production deploy, real provider API, live, MAX/WA/AI. Merge HOLD until explicit owner GO. MVP acceptance requires all 05A carried evidence gates and 05B tests, not just green unit tests.
+
+
+## Implementation checkpoint (not acceptance)
+Product HEAD 8e121f7baec6f8be30eddb0dd52c7effc87b7f4a; draft PR19. Migrations 019/020. Expected 312 tests, not verified; accepted baseline remains 295 on 05A.
+Setup service and tests, terminal revoke transaction, reactive reply service and tests, fail-closed replay, JSON/form routes and Russian forms committed. Replay positive proof/nonce/one-shot not implemented. Full Telegram/Bitrix/CRM fencing not complete. Setup injection wiring, session mutation race review, full real-PG matrix, throttle concurrency, resolver ownership, trusted proxy, browser accessibility and two local PG16 runs remain OPEN. No final acceptance, no live, merge HOLD.
