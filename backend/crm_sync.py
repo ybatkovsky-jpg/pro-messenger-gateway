@@ -14,6 +14,7 @@ def claim(pool,user,tenant,installation):
           AND o.status='processing' AND o.lease_expires_at<=clock_timestamp() RETURNING o.id""",(tenant,installation)).fetchall()
         for (oid,) in expired:_append(conn,user,tenant,"crm.sync",oid,result="failed")
         row=conn.execute("""SELECT o.id FROM crm_operation o JOIN crm_binding b ON b.tenant_id=o.tenant_id AND b.id=o.binding_id
+          JOIN channel_account a ON a.tenant_id=b.tenant_id AND a.id=b.account_id AND a.active
           JOIN bitrix_installation i ON i.tenant_id=b.tenant_id AND i.id=b.installation_id
           WHERE o.tenant_id=%s AND b.installation_id=%s AND i.status='active' AND o.status='pending' AND o.attempts<5 AND o.next_attempt_at<=clock_timestamp()
           ORDER BY o.created_at,o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""",(tenant,installation)).fetchone()
@@ -31,10 +32,11 @@ def _locked(conn,tenant,installation,job,client):
        c.origin_key,c.crm_contact_id,c.create_intent,b.origin_key,b.crm_entity_id,b.create_intent,o.attempts
        FROM crm_operation o JOIN crm_binding b ON b.tenant_id=o.tenant_id AND b.id=o.binding_id
        JOIN crm_identity c ON c.tenant_id=b.tenant_id AND c.id=b.identity_id
-       JOIN bitrix_installation i ON i.tenant_id=b.tenant_id AND i.id=b.installation_id
+       JOIN channel_account a ON a.tenant_id=b.tenant_id AND a.id=b.account_id AND a.active
+          JOIN bitrix_installation i ON i.tenant_id=b.tenant_id AND i.id=b.installation_id
        WHERE o.tenant_id=%s AND o.id=%s AND o.lease_token=%s AND o.status='processing'
        AND o.lease_expires_at>clock_timestamp() AND i.id=%s AND i.status='active' AND i.domain=%s
-       FOR SHARE OF i FOR UPDATE OF o,b,c""",(tenant,oid,token,installation,client._domain)).fetchone()
+       FOR SHARE OF a,i FOR UPDATE OF o,b,c""",(tenant,oid,token,installation,client._domain)).fetchone()
     if not row:raise LostLease()
     return row
 
