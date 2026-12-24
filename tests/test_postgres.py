@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 10]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 11]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 10
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 11
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"011_failure.sql"
+    p=tmp_path/"012_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='011_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='012_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -1592,7 +1592,7 @@ def test_bitrix_upgrade_backfill(tmp_path):
             for path in sorted(Path("migrations").glob("[0-9]*.sql")):
                 if path.name.startswith("010_"):
                     migration=path
-                else:
+                elif not path.name.startswith("011_"):
                     shutil.copyfile(path,tmp_path/path.name)
             assert migrate(dsn,tmp_path)==9
             t,account,conv,mid,other=[uuid4() for _ in range(5)]
@@ -1612,3 +1612,62 @@ def test_bitrix_upgrade_backfill(tmp_path):
                 assert conn.execute("SELECT message_id,status,attempts FROM bitrix_delivery").fetchall()==[(mid,"blocked",0)]
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def test_bitrix_reply_ingress(db,delivery_case,monkeypatch):
+    import httpx,json
+    from urllib.parse import urlencode
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    import backend.connectors.bitrix_replies as replies
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    url="https://gateway.example/bitrix/handler"
+    registered=[]
+    calls=[]
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        calls.append(method)
+        if method=="event.bind":
+            data=json.loads(request.content)
+            assert data["event"]==replies.EVENT and data["handler"]==url
+            registered.append({"event":replies.EVENT,"handler":url,"offline":0})
+            result=True
+        else:
+            assert method=="event.get"
+            result=registered
+        return httpx.Response(200,json={"result":result})
+    client=make(handler)
+    assert replies.subscribe(pool,owner,service,t,i,ring,client,url)
+    assert replies.subscribe(pool,owner,service,t,i,ring,client,url)
+    assert calls.count("event.bind")==1
+    app=create_app(bitrix_reply_config=(pool,service,t,i,ring,client,url))
+    fields={"event":replies.EVENT,"event_handler_id":"1","ts":"1700000000","data[CONNECTOR]":"pro_gateway_"+account.hex,"data[LINE]":"12"}
+    fields.update({"auth["+k+"]":auth[k] for k in ("domain","member_id","application_token","client_endpoint","server_endpoint")})
+    prefix="data[MESSAGES][0]"
+    fields.update({prefix+"[im][chat_id]":"10",prefix+"[im][message_id]":"20",prefix+"[message][user_id]":"30",prefix+"[message][text]":"reply",prefix+"[chat][id]":"123"})
+    def post(data):
+        with TestClient(app) as tc:
+            return tc.post("/bitrix/handler",content=urlencode(data),headers={"content-type":"application/x-www-form-urlencoded"}).status_code
+    for key,value in (("auth[application_token]","wrong"),("auth[domain]","wrong"),("data[LINE]","13"),("data[CONNECTOR]","wrong"),(prefix+"[chat][id]","999"),(prefix+"[message][text]","x"*4097)):
+        assert post(dict(fields,**{key:value}))==403
+    with monkeypatch.context() as patch:
+        def fail(*args,**kwargs):
+            raise RuntimeError("audit failure")
+        patch.setattr(replies,"_append",fail)
+        assert post(fields)==403
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM bitrix_reply").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0]==0
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        assert list(ex.map(post,[fields,fields]))==[200,200]
+    assert post(dict(fields,**{prefix+"[message][text]":"changed"}))==403
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM bitrix_reply").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM message WHERE direction='outbound'").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0]==1
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_reply").fetchall()==[]
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_line SET enabled=false,active=false WHERE tenant_id=%s AND id=%s",(t,binding))
+    assert post(dict(fields,**{prefix+"[im][message_id]":"21"}))==403
