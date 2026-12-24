@@ -52,6 +52,7 @@ def principal(pool,token):
         return row[0],row[1],members
 
 def login(pool,token,csrf,login_name,password,ip,pepper):
+    if not isinstance(csrf,str) or not csrf:raise AuthError("Недействительный запрос")
     name=normalize(login_name)
     if not 1<=len(name)<=128 or not 1<=len(password)<=128:raise AuthError("Неверный логин или пароль")
     buckets=sorted((hmac.digest(pepper,("login:"+name).encode(),"sha256"),hmac.digest(pepper,("ip:"+ip).encode(),"sha256")))
@@ -91,6 +92,7 @@ def login(pool,token,csrf,login_name,password,ip,pepper):
     return result
 
 def switch(pool,token,csrf,tenant):
+    if not isinstance(csrf,str) or not csrf:raise AuthError("Недействительный запрос")
     with pool.connection() as conn,conn.transaction():
         row=_session(conn,token,csrf,True)
         if not row[0] or tenant not in dict(_members(conn,row[0])):raise AuthError("Доступ запрещён")
@@ -100,6 +102,7 @@ def switch(pool,token,csrf,tenant):
         return result
 
 def logout(pool,token,csrf):
+    if not isinstance(csrf,str) or not csrf:raise AuthError("Недействительный запрос")
     with pool.connection() as conn,conn.transaction():
         row=_session(conn,token,csrf,True)
         conn.execute("UPDATE browser_session SET revoked_at=clock_timestamp() WHERE verifier=%s",(digest(token),))
