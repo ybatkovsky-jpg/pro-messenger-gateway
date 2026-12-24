@@ -33,3 +33,7 @@ MSG-09: operational security, load, retention, actual MAX rate saturation and HT
 
 ## Owner GO and 08A checkpoint
 Owner approved mock-only implementation and proposed limits. Migration 023 at d4df5f7, fixture update 14b2f44, durable run/mock draft foundation c6b695a6c48f0b57140a8fad71cf075193e069b8. Conservative reservation 9000 tokens per run, UTC daily budget, no refund. Current fixed mock uses one model call, no conversation content or tools, no network. OPEN: scoped read/knowledge tools, audit, global/account kill switches, opt-out/handoff, approval, UI, PG tests and full regression. No live credentials or deployment. Prior baseline 356/356 owner-reported; new code not locally verified.
+
+
+## 08B checkpoint
+Owner reports PG16 371/371 at 2211132 after ai_policy UPDATE grant for FOR SHARE. Runtime policy mutation privilege requires hardening before acceptance. Atomic approval 99ecb38, review tests 438856a, human controls 9eecda429068b0f8701b070b933155fe5bf6c3d2, run/draft control fence 8c81b1e25fd6400eb6890793b0514df292cd65b4. OPEN: consistent lock ordering across approval/run/control, tool control fence, audit controls/rejections, immutable edit versions and stale context, revoke tests, UI/API, global/account kill switches, full regression. No live or merge.
