@@ -20,3 +20,6 @@ WCAG 2.2 AA target, not certification: semantic landmarks, lang=ru, skip link, l
 
 ## Owner GO — 05A only
 Owner approved local login, 30 min idle / 8h absolute, 5 failures/15min login and 30/15min IP, auditor read-only including messages, owner/admin one manual replay only proven not-sent retryable, operator assigned-account reactive reply, trusted CLI provisioning. No browser service login/default password. All mutations including login/logout require CSRF and origin check; concurrent rate limits, no open redirects, safe templates, Russian errors, auth grants/RLS tests mandatory. Separate 05A PR; 05B only after acceptance. Merge HOLD; no live/prod/MAX/WhatsApp/AI.
+
+## 05A draft implementation
+Migrations 016/017, browser_auth, trusted CLI, opt-in browser router, escaped Russian HTML, basic scoped GET views. Tests 8c1dbca/6c83ae0 add four cases, expected 230 total. CI not verified. Remaining gates: real login role (not admin SET ROLE fixture), resolver ownership and grants, throttle concurrency/global hash cap, expiry/revoke and tenant rotation, complete role matrix, browser accessibility, pagination and all queue types, JSON contract, request ID, error handling, proxy deployment configuration, anonymous session cleanup. Current views bounded first 50 only; not final API. No 05B mutations. Merge HOLD.
