@@ -1,6 +1,8 @@
+ALTER TABLE channel_account ADD UNIQUE (tenant_id,id,provider);
 CREATE TABLE inbox_event (
  tenant_id uuid NOT NULL REFERENCES tenant(id),
  id uuid NOT NULL,
+ account_id uuid NOT NULL,
  provider text NOT NULL,
  event_key text NOT NULL,
  payload jsonb NOT NULL,
@@ -9,7 +11,8 @@ CREATE TABLE inbox_event (
  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
  created_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY (tenant_id,id),
- UNIQUE (tenant_id,provider,event_key)
+ FOREIGN KEY (tenant_id,account_id,provider) REFERENCES channel_account(tenant_id,id,provider),
+ UNIQUE (tenant_id,account_id,provider,event_key)
 );
 ALTER TABLE outbox RENAME COLUMN available_at TO next_attempt_at;
 ALTER TABLE outbox ADD COLUMN lease_token uuid,
