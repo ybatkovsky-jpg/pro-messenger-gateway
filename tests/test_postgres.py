@@ -2093,3 +2093,69 @@ def test_lifecycle_upgrade_011_to_013(tmp_path):
                 assert conn.execute("SELECT count(*) FROM bitrix_receipt").fetchone()[0]==0
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def test_uninstall_subscription_cleanup(db,reply_case):
+    import httpx,json
+    from backend.connectors.bitrix_lifecycle import subscribe_uninstall,uninstall
+    from backend.connectors.bitrix_cleanup import work_once
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    target="https://gateway.example/bitrix/uninstall"
+    registered=[]
+    removed=[]
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        data=json.loads(request.content)
+        if method=="event.get":result=registered
+        elif method=="event.bind":
+            assert data["event"]=="ONAPPUNINSTALL" and data["handler"]==target
+            registered.append({"event":data["event"],"handler":target,"offline":0})
+            result=True
+        elif method=="event.unbind":
+            removed.append((data["event"],data["handler"]))
+            result={"count":1}
+        elif method=="imconnector.activate":
+            assert data["ACTIVE"]=="0"
+            result=True
+        else:
+            assert method=="imconnector.unregister"
+            result={"result":True}
+        return httpx.Response(200,json={"result":result})
+    client=make(handler)
+    assert subscribe_uninstall(pool,owner,service,t,i,ring,client,target)
+    assert subscribe_uninstall(pool,owner,service,t,i,ring,client,target)
+    assert len(registered)==1
+    assert uninstall(pool,service,t,i,ring,client,auth)
+    assert not uninstall(pool,service,t,i,ring,client,auth)
+    for _ in range(4):assert work_once(pool,service,t,i,ring,client)
+    assert not work_once(pool,service,t,i,ring,client)
+    assert set(removed)=={("ONAPPUNINSTALL",target),("ONIMCONNECTORMESSAGEADD",url)}
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT uninstall_active,uninstall_reservation FROM bitrix_subscription").fetchone()==(False,None)
+        assert conn.execute("SELECT count(*) FROM bitrix_cleanup WHERE status='accepted'").fetchone()[0]==4
+
+def test_receipt_populated_full_rls(db,reply_case):
+    from urllib.parse import urlencode
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from backend.queue import claim,finish
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    job=claim(pool,service,t,telegram_only=True)
+    assert finish(pool,service,t,job,"accepted",provider_message_id="42")
+    mid=job[0]
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT message_id,status FROM bitrix_receipt").fetchall()==[(mid,"pending")]
+    with psycopg.connect(db[1]) as conn:
+        assert conn.execute("SELECT * FROM bitrix_receipt").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_receipt SET status='failed' WHERE tenant_id=%s AND message_id=%s",(t,mid)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_receipt(tenant_id,message_id) VALUES (%s,%s)",(t,mid))
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_receipt").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_receipt SET status='failed' WHERE tenant_id=%s AND message_id=%s",(t,mid)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_receipt(tenant_id,message_id) VALUES (%s,%s)",(t,mid))
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT message_id,status FROM bitrix_receipt").fetchall()==[(mid,"pending")]
