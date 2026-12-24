@@ -37,3 +37,18 @@ def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
             _append(conn,user,tenant,"message.send",mid,request_id=request_key)
         conn.execute("INSERT INTO ai_review(tenant_id,draft_id,actor_id,request_key,decision,body_hash,message_id) VALUES (%s,%s,%s,%s,%s,%s,%s)",(tenant,draft,user,request_key,decision,digest,mid))
         return mid,True
+
+
+def set_control(pool,user,tenant,account,conversation,*,opt_out=None,handoff=None):
+    if (opt_out is None and handoff is None) or any(v is not None and type(v) is not bool for v in (opt_out,handoff)):
+        raise AgentDenied("invalid control")
+    with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
+        if not conn.execute("""SELECT 1 FROM conversation c JOIN channel_account a ON a.tenant_id=c.tenant_id AND a.id=c.account_id
+            WHERE c.tenant_id=%s AND c.account_id=%s AND c.id=%s AND a.active FOR SHARE OF a""",(tenant,account,conversation)).fetchone():
+            raise AgentDenied("conversation unavailable")
+        conn.execute("""INSERT INTO ai_conversation_control(tenant_id,account_id,conversation_id,opted_out,handed_off)
+            VALUES (%s,%s,%s,COALESCE(%s,false),COALESCE(%s,false))
+            ON CONFLICT(tenant_id,account_id,conversation_id) DO UPDATE SET
+            opted_out=COALESCE(%s,ai_conversation_control.opted_out),
+            handed_off=COALESCE(%s,ai_conversation_control.handed_off)""",(tenant,account,conversation,opt_out,handoff,opt_out,handoff))
+        return True
