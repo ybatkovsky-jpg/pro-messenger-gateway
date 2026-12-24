@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 8]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 9]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 8
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 9
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"009_failure.sql"
+    p=tmp_path/"010_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='009_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='010_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -1069,3 +1069,228 @@ def test_bitrix_exchange_mock():
         return httpx.Response(200,json={"access_token":"fake-access"})
     client=BitrixClient("edge.bitrix24.ru","app.edge","fake-secret",httpx.MockTransport(handler),member_id="edge-member")
     assert client.exchange("fake-code")=={"access_token":"fake-access"}
+
+
+def test_bitrix_open_lines(db,bitrix_case,caplog):
+    import httpx,json,logging
+    from backend.connectors.bitrix import install,BitrixError
+    from backend.connectors.bitrix_lines import bind_line,configure_line,list_lines
+    from backend.auth import AccessDenied
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    i=install(pool,owner,t,ring,make(verify),auth)
+    account=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','line-bot')",(t,account))
+    binding=bind_line(pool,owner,t,i,12,account)
+    assert bind_line(pool,owner,t,i,12,account)==binding
+    with pytest.raises(BitrixError):
+        bind_line(pool,owner,t,i,13,account)
+    calls=[]
+    connector="pro_gateway_"+account.hex
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        data=json.loads(request.content)
+        assert data["auth"]==auth["access_token"]
+        calls.append(method)
+        if method=="imopenlines.config.list.get":
+            result=[{"ID":"12"}]
+        elif method=="imconnector.register":
+            assert data["ID"]==connector
+            result={"result":True}
+        elif method=="imconnector.status":
+            result={"LINE":12,"CONNECTOR":connector,"STATUS":True,"CONFIGURED":True,"ERROR":False}
+        else:
+            assert data["LINE"]==12 and data["CONNECTOR"]==connector
+            result=True
+        return httpx.Response(200,json={"result":result})
+    client=make(handler)
+    args=(pool,owner,service,t,binding,ring,client,"https://gateway.example/settings",{"DATA_IMAGE":"data:image/svg+xml,%3Csvg%2F%3E"})
+    with caplog.at_level(logging.DEBUG):
+        assert list_lines(pool,owner,service,t,i,ring,client)==[{"ID":"12"}]
+        assert configure_line(*args)
+        assert configure_line(*args)
+    assert auth["access_token"] not in caplog.text
+    assert calls.count("imconnector.activate")==2
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(True,)
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_line").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_line SET active=false").rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_line(tenant_id,id,installation_id,line_id,connector_id,account_id) VALUES (%s,%s,%s,13,'other',%s)",(t,uuid4(),i,account))
+    with pytest.raises(AccessDenied):
+        configure_line(pool,service,service,t,binding,ring,client,args[-2],args[-1])
+    denied=make(lambda request:httpx.Response(403,json={"error":"insufficient_scope","error_description":auth["access_token"]}))
+    with pytest.raises(BitrixError,match="Bitrix REST failed"):
+        configure_line(*args[:6],denied,*args[7:])
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(False,)
+        conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s AND id=%s",(t,i))
+    before=len(calls)
+    with pytest.raises(BitrixError):
+        configure_line(*args)
+    assert len(calls)==before
+
+
+@pytest.fixture
+def line_case(db,bitrix_case):
+    from backend.connectors.bitrix import install
+    from backend.connectors.bitrix_lines import bind_line
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    i=install(pool,owner,t,ring,make(verify),auth)
+    account=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','line-bot')",(t,account))
+    binding=bind_line(pool,owner,t,i,12,account)
+    return pool,t,foreign,owner,service,ring,auth,make,i,account,binding
+
+def _line_response(request,account):
+    import httpx,json
+    method=request.url.path.split("/")[-1]
+    if method=="imopenlines.config.list.get":
+        result=[{"ID":"12"}]
+    elif method=="imconnector.register":
+        result={"result":True}
+    elif method=="imconnector.status":
+        result={"LINE":12,"CONNECTOR":"pro_gateway_"+account.hex,"STATUS":True,"CONFIGURED":True,"ERROR":False}
+    else:
+        result=True
+    return httpx.Response(200,json={"result":result})
+
+def _configure_case(case,client):
+    from backend.connectors.bitrix_lines import configure_line
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    return configure_line(pool,owner,service,t,binding,ring,client,"https://gateway.example/settings",{})
+
+def test_open_lines_refresh_rest(db,line_case,caplog):
+    import httpx,json,logging
+    from backend.connectors.bitrix import BitrixError
+    from backend.connectors.bitrix_lines import list_lines
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    new=secrets.token_urlsafe(32)
+    calls=[]
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path=="/oauth/token/":
+            return httpx.Response(200,json=dict(auth,access_token=new,refresh_token="new-refresh"))
+        assert json.loads(request.content)["auth"]==new
+        return _line_response(request,account)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+    client=make(handler)
+    with caplog.at_level(logging.DEBUG):
+        assert list_lines(pool,owner,service,t,i,ring,client)==[{"ID":"12"}]
+        assert list_lines(pool,owner,service,t,i,ring,client)==[{"ID":"12"}]
+    assert calls.count("/oauth/token/")==1 and len(calls)==3
+    assert new not in caplog.text and auth["access_token"] not in caplog.text
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+    failed=[]
+    def fail(request):
+        failed.append(request.url.path)
+        return httpx.Response(400,json={"error":"invalid_grant"})
+    for _ in range(2):
+        with pytest.raises(BitrixError):
+            list_lines(pool,owner,service,t,i,ring,make(fail))
+    assert failed==["/oauth/token/"]
+
+@pytest.mark.parametrize("stage",["imopenlines.config.list.get","imconnector.register","imconnector.activate","imconnector.connector.data.set","imconnector.status"])
+@pytest.mark.parametrize("failure",["denied","exception","malformed"])
+def test_open_lines_stage_failure(db,line_case,stage,failure):
+    import httpx
+    from backend.connectors.bitrix import BitrixError
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    good=make(lambda request:_line_response(request,account))
+    assert _configure_case(line_case,good)
+    calls=[]
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        calls.append(method)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT active FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(False,)
+        if method==stage:
+            if failure=="exception":
+                raise httpx.ReadTimeout("mock failure")
+            if failure=="denied":
+                return httpx.Response(403,json={"error":"denied"})
+            return httpx.Response(200,json={"result":None})
+        return _line_response(request,account)
+    with pytest.raises(BitrixError):
+        _configure_case(line_case,make(handler))
+    assert calls[-1]==stage
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active,provisioning_reservation FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(False,None)
+    assert _configure_case(line_case,good)
+
+@pytest.mark.parametrize("change",["nonce","disabled","binding","revoked"])
+def test_open_lines_fencing(db,line_case,change):
+    from threading import Event
+    from backend.connectors.bitrix import BitrixError
+    from backend.connectors.bitrix_lines import set_binding_enabled
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    entered,release=Event(),Event()
+    def handler(request):
+        if request.url.path.endswith("imconnector.status"):
+            entered.set()
+            assert release.wait(10)
+        return _line_response(request,account)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(_configure_case,line_case,make(handler))
+        try:
+            assert entered.wait(10)
+            second=executor.submit(_configure_case,line_case,make(lambda request:pytest.fail("concurrent HTTP")))
+            with pytest.raises(BitrixError):
+                second.result(timeout=5)
+            if change=="disabled":
+                set_binding_enabled(pool,owner,t,binding,False)
+            else:
+                with psycopg.connect(db[0]) as conn:
+                    if change=="nonce":
+                        conn.execute("UPDATE bitrix_installation SET nonce=%s WHERE tenant_id=%s AND id=%s",(secrets.token_bytes(12),t,i))
+                    elif change=="revoked":
+                        conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s AND id=%s",(t,i))
+                    else:
+                        conn.execute("UPDATE bitrix_line SET line_id=13 WHERE tenant_id=%s AND id=%s",(t,binding))
+        finally:
+            release.set()
+        with pytest.raises(BitrixError,match="binding changed"):
+            first.result(timeout=10)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active,provisioning_reservation FROM bitrix_line WHERE tenant_id=%s AND id=%s",(t,binding)).fetchone()==(False,None)
+    if change=="disabled":
+        with pytest.raises(BitrixError):
+            _configure_case(line_case,make(lambda request:pytest.fail("disabled HTTP")))
+
+def test_open_lines_pagination(db,line_case):
+    import httpx,json
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    offsets=[]
+    def handler(request):
+        if request.url.path.endswith("imopenlines.config.list.get"):
+            params=json.loads(request.content)["PARAMS"]
+            offsets.append(params["offset"])
+            assert params["limit"]==50
+            return httpx.Response(200,json={"result":[{"ID":str(x)} for x in range(100,150)] if params["offset"]==0 else [{"ID":"12"}]})
+        return _line_response(request,account)
+    assert _configure_case(line_case,make(handler))
+    assert offsets==[0,50]
+
+def test_open_lines_rls_fk(db,line_case):
+    from backend.connectors.bitrix import install,BitrixError
+    from backend.connectors.bitrix_lines import bind_line
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    other_account=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','foreign-bot')",(foreign,other_account))
+    with pool.connection() as conn:
+        assert conn.execute("SELECT * FROM bitrix_line").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_line SET active=false").rowcount==0
+    with tenant_transaction(pool,t) as conn:
+        with pytest.raises(psycopg.errors.ForeignKeyViolation),conn.transaction():
+            conn.execute("INSERT INTO bitrix_line(tenant_id,id,installation_id,line_id,connector_id,account_id) VALUES (%s,%s,%s,13,'foreign_account',%s)",(t,uuid4(),i,other_account))
+        for sql in ("DELETE FROM bitrix_line","TRUNCATE bitrix_line"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute(sql)
+    with tenant_transaction(pool,foreign) as conn:
+        with pytest.raises(psycopg.errors.ForeignKeyViolation),conn.transaction():
+            conn.execute("INSERT INTO bitrix_line(tenant_id,id,installation_id,line_id,connector_id,account_id) VALUES (%s,%s,%s,13,'foreign_installation',%s)",(foreign,uuid4(),i,other_account))

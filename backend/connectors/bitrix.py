@@ -46,6 +46,19 @@ class BitrixClient:
         except Exception:
             raise BitrixError("Bitrix authorization failed") from None
 
+    def rest(self,method,token,params):
+        if method not in {"imopenlines.config.list.get","imconnector.register","imconnector.activate","imconnector.connector.data.set","imconnector.status"} or "auth" in params:
+            raise BitrixError("unsupported REST request")
+        try:
+            with httpx.Client(transport=self._transport,timeout=10,follow_redirects=False,trust_env=False) as client:
+                response=client.post("https://"+self.domain+"/rest/"+method,json={**params,"auth":token})
+                data=response.json()
+            if response.status_code!=200 or not isinstance(data,dict) or data.get("error") or "result" not in data:
+                raise BitrixError("Bitrix REST failed")
+            return data["result"]
+        except Exception:
+            raise BitrixError("Bitrix REST failed") from None
+
     def verify(self,token):
         result=self._post("https://"+self.domain+"/rest/app.info",{"auth":token})
         if not isinstance(result.get("result"),dict) or result["result"].get("CODE")!=self.client_id:
