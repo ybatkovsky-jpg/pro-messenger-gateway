@@ -53,7 +53,7 @@ def send_message(pool,user,tenant,account,conversation,body,key,*,proactive=Fals
             from backend.consent import _require_for_conversation
             _require_for_conversation(conn,tenant,account,conversation,scope)
         mid=uuid4()
-        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound',%s,%s)",(tenant,account,conversation,mid,key,body))
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,proactive_scope) VALUES (%s,%s,%s,%s,'outbound',%s,%s,%s)",(tenant,account,conversation,mid,key,body,scope if proactive else None))
         conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,mid))
         from backend.audit import _append
         _append(conn,user,tenant,"message.send",mid)
