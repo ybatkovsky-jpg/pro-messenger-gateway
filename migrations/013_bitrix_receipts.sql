@@ -20,3 +20,8 @@ ALTER TABLE bitrix_receipt FORCE ROW LEVEL SECURITY;
 CREATE POLICY receipt_tenant ON bitrix_receipt TO gateway_runtime USING(tenant_id=NULLIF(current_setting('gateway.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=NULLIF(current_setting('gateway.tenant_id',true),'')::uuid);
 GRANT SELECT,INSERT,UPDATE ON bitrix_receipt TO gateway_runtime;
 REVOKE DELETE,TRUNCATE ON bitrix_receipt FROM gateway_runtime;
+
+ALTER TABLE bitrix_subscription ADD COLUMN uninstall_handler_url text;
+ALTER TABLE bitrix_subscription ADD COLUMN uninstall_active boolean NOT NULL DEFAULT false;
+ALTER TABLE bitrix_subscription ADD COLUMN uninstall_reservation uuid;
+ALTER TABLE bitrix_cleanup ADD COLUMN event_name text NOT NULL DEFAULT 'ONIMCONNECTORMESSAGEADD';
