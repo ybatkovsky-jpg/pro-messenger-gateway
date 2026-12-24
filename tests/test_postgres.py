@@ -30,7 +30,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 1]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 2]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -54,16 +54,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 2
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"002_failure.sql"
+    p=tmp_path/"003_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='002_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='003_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -122,3 +122,77 @@ def test_no_context_and_pool_reuse(db,seeded):
                 conn.execute("INSERT INTO tenant VALUES (%s,'denied')",(uuid4(),))
         with tenant_transaction(pool,b) as conn:
             assert conn.execute("SELECT id FROM tenant").fetchall()==[(b,)]
+
+
+def test_queue_atomic_and_concurrent(db,seeded):
+    from backend.queue import receive, materialize, PayloadConflict
+    a,b,account,chat,msg=seeded
+    with ConnectionPool(db[1],min_size=2,max_size=4) as pool:
+        barrier=Barrier(2)
+        def run():
+            barrier.wait(timeout=10)
+            return receive(pool,a,"telegram","event-queue",{"text":"hello"})
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures=[ex.submit(run) for _ in range(2)]
+            results=[f.result(timeout=30) for f in futures]
+        assert sorted(x[1] for x in results)==[False,True]
+        event=results[0][0]
+        assert event==results[1][0]
+        with pytest.raises(PayloadConflict):
+            receive(pool,a,"telegram","event-queue",{"text":"changed"})
+        def fail():
+            raise RuntimeError("injected")
+        with pytest.raises(RuntimeError,match="injected"):
+            materialize(pool,a,event,account,chat,"hello",fail)
+        with tenant_transaction(pool,a) as conn:
+            assert conn.execute("SELECT count(*) FROM message WHERE idempotency_key=%s",(str(event),)).fetchone()[0]==0
+            assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0]==1
+        assert materialize(pool,a,event,account,chat,"hello")
+        assert materialize(pool,a,event,account,chat,"hello") is None
+
+def test_worker_claim_fencing_and_retry(db):
+    from backend.queue import receive,materialize,claim,finish,work_once,MAX_ATTEMPTS
+    t,account,chat=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'worker')",(t,))
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','worker')",(t,account))
+        conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'chat')",(t,account,chat))
+    with ConnectionPool(db[1],min_size=2,max_size=4) as pool:
+        event,_=receive(pool,t,"telegram","worker",{})
+        message=materialize(pool,t,event,account,chat,"body")
+        barrier=Barrier(2)
+        def run():
+            barrier.wait(timeout=10)
+            return claim(pool,t)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures=[ex.submit(run) for _ in range(2)]
+            jobs=[f.result(timeout=30) for f in futures]
+        assert sum(j is not None for j in jobs)==1
+        job=next(j for j in jobs if j)
+        assert finish(pool,t,job,"retry",10)
+        assert not finish(pool,t,job,"accepted")
+        assert claim(pool,t) is None
+        for i in range(2,MAX_ATTEMPTS+1):
+            with tenant_transaction(pool,t) as conn:
+                conn.execute("UPDATE outbox SET next_attempt_at=now()")
+            job=claim(pool,t)
+            assert job[2]==i
+            assert finish(pool,t,job,"retry")
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT status FROM outbox").fetchone()[0]=="failed"
+        event,_=receive(pool,t,"telegram","expiry",{})
+        materialize(pool,t,event,account,chat,"body")
+        job=claim(pool,t)
+        with tenant_transaction(pool,t) as conn:
+            conn.execute("UPDATE outbox SET lease_expires_at=now()-interval '1 second' WHERE status='processing'")
+        assert claim(pool,t) is None
+        assert not finish(pool,t,job,"accepted")
+        event,_=receive(pool,t,"telegram","timeout",{})
+        materialize(pool,t,event,account,chat,"body")
+        def sender(message):
+            with tenant_transaction(pool,t) as conn:
+                conn.execute("SELECT * FROM outbox WHERE message_id=%s FOR UPDATE NOWAIT",(message,))
+            raise TimeoutError()
+        assert work_once(pool,t,sender)
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE status='uncertain'").fetchone()[0]==2
