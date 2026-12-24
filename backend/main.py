@@ -3,12 +3,16 @@ from backend.connectors.telegram_ingress import router
 
 from backend.connectors.bitrix import router as bitrix_router
 
-def create_app(webhook_pool=None,bitrix_config=None):
+from backend.connectors.bitrix_replies import router as reply_router
+
+def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None):
     app=FastAPI(title="PRO Messenger Gateway",version="0.1.0")
     app.state.webhook_pool=webhook_pool
     app.include_router(router)
     app.state.bitrix_config=bitrix_config
     app.include_router(bitrix_router)
+    app.state.bitrix_reply_config=bitrix_reply_config
+    app.include_router(reply_router)
     @app.get("/health")
     def health() -> dict[str,str]:
         return {"status":"ok"}

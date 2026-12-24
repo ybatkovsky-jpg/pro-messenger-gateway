@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 10]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 11]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 10
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 11
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"011_failure.sql"
+    p=tmp_path/"012_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='011_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='012_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -1592,7 +1592,7 @@ def test_bitrix_upgrade_backfill(tmp_path):
             for path in sorted(Path("migrations").glob("[0-9]*.sql")):
                 if path.name.startswith("010_"):
                     migration=path
-                else:
+                elif not path.name.startswith("011_"):
                     shutil.copyfile(path,tmp_path/path.name)
             assert migrate(dsn,tmp_path)==9
             t,account,conv,mid,other=[uuid4() for _ in range(5)]
@@ -1612,3 +1612,215 @@ def test_bitrix_upgrade_backfill(tmp_path):
                 assert conn.execute("SELECT message_id,status,attempts FROM bitrix_delivery").fetchall()==[(mid,"blocked",0)]
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def test_bitrix_reply_ingress(db,delivery_case,monkeypatch):
+    import httpx,json
+    from urllib.parse import urlencode
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    import backend.connectors.bitrix_replies as replies
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    url="https://gateway.example/bitrix/handler"
+    registered=[]
+    calls=[]
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        calls.append(method)
+        if method=="event.bind":
+            data=json.loads(request.content)
+            assert data["event"]==replies.EVENT and data["handler"]==url
+            registered.append({"event":replies.EVENT,"handler":url,"offline":0})
+            result=True
+        else:
+            assert method=="event.get"
+            result=registered
+        return httpx.Response(200,json={"result":result})
+    client=make(handler)
+    assert replies.subscribe(pool,owner,service,t,i,ring,client,url)
+    assert replies.subscribe(pool,owner,service,t,i,ring,client,url)
+    assert calls.count("event.bind")==1
+    app=create_app(bitrix_reply_config=(pool,service,t,i,ring,client,url))
+    fields={"event":replies.EVENT,"event_handler_id":"1","ts":"1700000000","data[CONNECTOR]":"pro_gateway_"+account.hex,"data[LINE]":"12"}
+    fields.update({"auth["+k+"]":auth[k] for k in ("domain","member_id","application_token","client_endpoint","server_endpoint")})
+    prefix="data[MESSAGES][0]"
+    fields.update({prefix+"[im][chat_id]":"10",prefix+"[im][message_id]":"20",prefix+"[message][user_id]":"30",prefix+"[message][text]":"reply",prefix+"[chat][id]":"123"})
+    def post(data):
+        with TestClient(app) as tc:
+            return tc.post("/bitrix/handler",content=urlencode(data),headers={"content-type":"application/x-www-form-urlencoded"}).status_code
+    for key,value in (("auth[application_token]","wrong"),("auth[domain]","wrong"),("data[LINE]","13"),("data[CONNECTOR]","wrong"),(prefix+"[chat][id]","999"),(prefix+"[message][text]","x"*4097)):
+        assert post(dict(fields,**{key:value}))==403
+    with monkeypatch.context() as patch:
+        def fail(*args,**kwargs):
+            raise RuntimeError("audit failure")
+        patch.setattr(replies,"_append",fail)
+        assert post(fields)==403
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM bitrix_reply").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0]==0
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        assert list(ex.map(post,[fields,fields]))==[200,200]
+    assert post(dict(fields,**{prefix+"[message][text]":"changed"}))==403
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM bitrix_reply").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM message WHERE direction='outbound'").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0]==1
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_reply").fetchall()==[]
+    from backend.credentials import store
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    token=("123:"+secrets.token_hex(16)).encode()
+    store(pool,owner,t,account,"telegram",ring,token)
+    sent=[]
+    def telegram(request):
+        sent.append(request)
+        assert request.url.path.endswith("/sendMessage")
+        assert json.loads(request.content)["text"]=="reply"
+        return httpx.Response(200,json={"ok":True,"result":{"message_id":42}})
+    telegram_client=TelegramClient(httpx.MockTransport(telegram))
+    assert work_telegram_once(pool,service,t,ring,telegram_client)
+    assert post(fields)==200
+    assert not work_telegram_once(pool,service,t,ring,telegram_client)
+    assert len(sent)==1
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,attempts FROM outbox").fetchall()==[("accepted",1)]
+        assert conn.execute("SELECT count(*) FROM bitrix_delivery").fetchone()[0]==1
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_line SET enabled=false,active=false WHERE tenant_id=%s AND id=%s",(t,binding))
+    assert post(dict(fields,**{prefix+"[im][message_id]":"21"}))==403
+
+
+@pytest.fixture
+def reply_case(db,delivery_case):
+    import httpx
+    from backend.main import create_app
+    from backend.connectors.bitrix_replies import EVENT
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    url="https://gateway.example/bitrix/handler"
+    client=make(lambda request:httpx.Response(200,json={"result":[]}))
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO bitrix_subscription(tenant_id,installation_id,handler_url,active) VALUES (%s,%s,%s,true)",(t,i,url))
+    fields={"event":EVENT,"event_handler_id":"1","ts":"1700000000","data[CONNECTOR]":"pro_gateway_"+account.hex,"data[LINE]":"12"}
+    fields.update({"auth["+k+"]":auth[k] for k in ("domain","member_id","application_token","client_endpoint","server_endpoint")})
+    p="data[MESSAGES][0]"
+    fields.update({p+"[im][chat_id]":"10",p+"[im][message_id]":"20",p+"[message][user_id]":"30",p+"[message][text]":"reply",p+"[chat][id]":"123"})
+    return case,url,client,fields,create_app(bitrix_reply_config=(pool,service,t,i,ring,client,url))
+
+@pytest.mark.parametrize("kind",["content","limit","duplicate","unknown","malformed","member","endpoint","server","token","domain","connector","line","disabled","reauthorize","length","chat","cross","batch","echo"])
+def test_reply_rejections(db,reply_case,kind,caplog):
+    from urllib.parse import urlencode
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    p="data[MESSAGES][0]"
+    changes={"unknown":("unknown","x"),"malformed":("event","bad"),"member":("auth[member_id]","wrong"),"endpoint":("auth[client_endpoint]","https://wrong/"),"server":("auth[server_endpoint]","https://wrong/"),"token":("auth[application_token]","wrong"),"domain":("auth[domain]","wrong"),"connector":("data[CONNECTOR]","wrong"),"line":("data[LINE]","13"),"length":(p+"[message][text]","x"*4097),"chat":(p+"[chat][id]","999"),"echo":("event","ONIMCONNECTORMESSAGESENT")}
+    if kind in changes:
+        k,v=changes[kind]; fields[k]=v
+    if kind=="batch":
+        fields.update({k.replace("[0]","[1]"):v for k,v in list(fields.items()) if k.startswith(p)})
+        fields["data[MESSAGES][1][im][message_id]"]="21"
+        fields["data[MESSAGES][1][chat][id]"]="999"
+    if kind=="cross":
+        app=create_app(bitrix_reply_config=(pool,service,foreign,i,ring,client,url))
+    with psycopg.connect(db[0]) as conn:
+        if kind=="disabled":
+            conn.execute("UPDATE bitrix_line SET enabled=false,active=false WHERE tenant_id=%s AND id=%s",(t,binding))
+        if kind=="reauthorize":
+            conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s AND id=%s",(t,i))
+    body=urlencode(fields)
+    if kind=="duplicate": body+="&event=ONIMCONNECTORMESSAGEADD"
+    if kind=="limit": body="x"*262145
+    with TestClient(app) as tc:
+        response=tc.post("/bitrix/handler",content=body,headers={"content-type":"application/json" if kind=="content" else "application/x-www-form-urlencoded"})
+    assert response.status_code==({"content":400,"limit":413}.get(kind,403))
+    assert auth["application_token"] not in response.text+caplog.text
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM bitrix_reply").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM message WHERE direction='outbound'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0]==0
+
+@pytest.mark.parametrize("change",["nonce","status","reservation","handler"])
+def test_reply_subscription_fence(db,reply_case,change):
+    import httpx
+    from threading import Event
+    from backend.connectors.bitrix_replies import subscribe,EVENT
+    from backend.connectors.bitrix import BitrixError
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    entered,release=Event(),Event()
+    def handler(request):
+        entered.set()
+        assert release.wait(10)
+        return httpx.Response(200,json={"result":[{"event":EVENT,"handler":url,"offline":0}]})
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        first=ex.submit(subscribe,pool,owner,service,t,i,ring,make(handler),url)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(BitrixError):
+                subscribe(pool,owner,service,t,i,ring,client,url)
+            with psycopg.connect(db[0]) as conn:
+                if change=="nonce":
+                    conn.execute("UPDATE bitrix_installation SET nonce=%s WHERE tenant_id=%s AND id=%s",(secrets.token_bytes(12),t,i))
+                elif change=="status":
+                    conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s AND id=%s",(t,i))
+                elif change=="reservation":
+                    conn.execute("UPDATE bitrix_subscription SET reservation=%s WHERE tenant_id=%s AND installation_id=%s",(uuid4(),t,i))
+                else:
+                    conn.execute("UPDATE bitrix_subscription SET handler_url='https://other.example/bitrix/handler' WHERE tenant_id=%s AND installation_id=%s",(t,i))
+        finally:
+            release.set()
+        with pytest.raises(BitrixError):
+            first.result(timeout=10)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT active FROM bitrix_subscription").fetchone()==(False,)
+
+
+@pytest.mark.parametrize("kind",["get_error","bind_error","reconcile"])
+def test_reply_subscription_errors(db,reply_case,kind):
+    import httpx
+    from backend.connectors.bitrix_replies import subscribe,EVENT
+    from backend.connectors.bitrix import BitrixError
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    calls=[]
+    def handler(request):
+        method=request.url.path.split("/")[-1]
+        calls.append(method)
+        if kind=="get_error" or method=="event.bind":
+            return httpx.Response(400,json={"error":"ERROR_CORE"})
+        return httpx.Response(200,json={"result":[{"event":EVENT,"handler":url,"offline":0}] if kind=="reconcile" and "event.bind" in calls else []})
+    if kind=="reconcile":
+        assert subscribe(pool,owner,service,t,i,ring,make(handler),url)
+    else:
+        with pytest.raises(BitrixError):
+            subscribe(pool,owner,service,t,i,ring,make(handler),url)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT active,reservation FROM bitrix_subscription").fetchone()==(kind=="reconcile",None)
+    assert calls.count("event.bind")== (0 if kind=="get_error" else 1)
+
+def test_reply_rls_grants(db,reply_case):
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from urllib.parse import urlencode
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    with pool.connection() as conn:
+        for table in ("bitrix_subscription","bitrix_reply"):
+            assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+        assert conn.execute("SELECT count(*) FROM pg_class WHERE relname IN ('bitrix_subscription','bitrix_reply') AND relrowsecurity AND relforcerowsecurity").fetchone()[0]==2
+    with tenant_transaction(pool,foreign) as conn:
+        for table in ("bitrix_subscription","bitrix_reply"):
+            assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+        assert conn.execute("UPDATE bitrix_subscription SET active=false WHERE tenant_id=%s",(t,)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_subscription(tenant_id,installation_id,handler_url) VALUES (%s,%s,%s)",(t,i,url))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_reply VALUES (%s,%s,1,1,%s,%s)",(t,i,"a"*64,uuid4()))
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("UPDATE bitrix_subscription SET active=true WHERE tenant_id=%s",(t,)).rowcount==1
+        for statement in ("DELETE FROM bitrix_subscription","TRUNCATE bitrix_subscription","DELETE FROM bitrix_reply","TRUNCATE bitrix_reply","UPDATE bitrix_reply SET payload_hash='x'"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute(statement)
