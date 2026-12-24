@@ -1,4 +1,7 @@
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl,urlencode
+import hashlib,hmac
+from psycopg import Error as DatabaseError
+from psycopg_pool import PoolTimeout
 from uuid import UUID,uuid4
 from fastapi import APIRouter,Request
 from fastapi.responses import HTMLResponse,RedirectResponse,Response,JSONResponse
@@ -18,7 +21,7 @@ TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="
 {% else %}<nav aria-label="Разделы">{% for path,label in links %}<a href="{{ path }}">{{ label }}</a>{% endfor %}</nav>
 {% if tenants %}<form method="post" action="/session/tenant"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Организация <select name="tenant_id">{% for tenant in tenants %}<option value="{{ tenant }}">{{ tenant }}</option>{% endfor %}</select></label><button>Выбрать</button></form>{% endif %}
 {% if rows %}<table><caption>{{ title }}</caption><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody></table>{% else %}<p>Нет данных для отображения.</p>{% endif %}
-<form method="post" action="/session/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Выйти</button></form>{% endif %}
+{% if next_url %}<p><a href="{{ next_url }}">Следующая страница</a></p>{% endif %}<form method="post" action="/session/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Выйти</button></form>{% endif %}
 </main></body></html>""")
 LINKS=[("/ui","Обзор"),("/ui/tenants","Организации"),("/ui/accounts","Каналы Telegram"),("/ui/dialogs","Диалоги"),("/ui/queues","Очереди и доставка"),("/ui/audit","Журнал аудита")]
 def secure(response):
@@ -106,10 +109,16 @@ def shell(request:Request):
     if path=="/ui/audit" and role not in ("owner","admin","auditor"):return page("Доступ запрещён",403,error="Недостаточно прав")
     links=[x for x in LINKS if x[0]!="/ui/audit" or role in ("owner","admin","auditor")]
     rows=[]
+    next_url=None
     if tenant is not None and path not in ("/ui","/ui/tenants"):
-        try:rows=read_rows(config(request)[1],user,tenant,role,path)
+        try:
+            items,next_cursor=list_page(request,user,tenant,role,path)
+            rows=[list(item.values()) for item in items]
+            if next_cursor:next_url=path+"?"+urlencode({"cursor":next_cursor,"limit":request.query_params.get("limit","50")})
+        except ValueError:return page("Ошибка запроса",422,error="Недействительный курсор или лимит")
+        except (DatabaseError,PoolTimeout):return page("Сервис недоступен",503,error="Повторите позже")
         except AccessDenied:return page("Доступ запрещён",403,error="Недостаточно прав")
-    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows)
+    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows,next_url=next_url)
 
 def read_rows(pool,user,tenant,role,path,dialog=None):
     if role=="operator":
@@ -162,3 +171,67 @@ def api_session(request:Request):
     except auth.AuthError:return api_response(status=401,code="unauthenticated",message="Требуется вход")
     role=members.get(tenant)
     return api_response({"user_id":user,"tenant_id":tenant,"role":role,"permissions":["read"]+(["audit.read"] if role in ("owner","admin","auditor") else [])})
+
+
+# H4a: UUID keyset for tables without creation timestamps; audit uses UUID too.
+LIST_SQL={
+    "/ui/accounts":("SELECT id,provider,external_id FROM channel_account WHERE tenant_id=%s AND (%s::uuid IS NULL OR id=%s) AND (%s::uuid IS NULL OR id>%s) ORDER BY id LIMIT %s",("id","provider","external_id")),
+    "/ui/dialogs":("SELECT id,account_id,external_chat_id FROM conversation WHERE tenant_id=%s AND (%s::uuid IS NULL OR account_id=%s) AND (%s::uuid IS NULL OR id>%s) ORDER BY id LIMIT %s",("id","account_id","external_chat_id")),
+    "/ui/queues":("SELECT o.message_id,o.status,o.attempts,o.next_attempt_at FROM outbox o JOIN message m ON m.tenant_id=o.tenant_id AND m.id=o.message_id WHERE o.tenant_id=%s AND (%s::uuid IS NULL OR m.account_id=%s) AND (%s::uuid IS NULL OR o.message_id>%s) ORDER BY o.message_id LIMIT %s",("message_id","status","attempts","next_attempt_at")),
+    "/ui/audit":("SELECT id,action,result,target_id,created_at FROM audit_event WHERE tenant_id=%s AND (%s::uuid IS NULL OR id>%s) ORDER BY id LIMIT %s",("id","action","result","target_id","created_at")),
+}
+
+def cursor_signature(pepper,user,tenant,role,path,key):
+    scope="|".join(map(str,("h4a-v1",user,tenant,role,path,key)))
+    return hmac.new(pepper,scope.encode(),hashlib.sha256).hexdigest()
+
+def decode_cursor(raw,pepper,user,tenant,role,path):
+    if raw is None:return None
+    if len(raw)!=101:raise ValueError("cursor")
+    key,sig=raw.split(".",1)
+    key=UUID(key)
+    if not hmac.compare_digest(sig,cursor_signature(pepper,user,tenant,role,path,key)):raise ValueError("cursor")
+    return key
+
+def list_page(request,user,tenant,role,path):
+    if role not in ("owner","admin","operator","auditor") or (path=="/ui/audit" and role=="operator"):raise AccessDenied()
+    params=request.query_params
+    if set(params)-{"cursor","limit"} or any(len(params.getlist(k))!=1 for k in params):raise ValueError("parameters")
+    limit=int(params.get("limit","50"))
+    if not 1<=limit<=100:raise ValueError("limit")
+    pool=config(request)[1]
+    pepper=config(request)[3]
+    after=decode_cursor(params.get("cursor"),pepper,user,tenant,role,path)
+    if role=="operator":
+        with pool.connection() as conn,conn.transaction():
+            conn.execute("SELECT set_config('gateway.user_id',%s,true)",(str(user),))
+            conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(tenant),))
+            accounts=[r[0] for r in conn.execute("SELECT account_id FROM membership_account WHERE tenant_id=%s AND user_id=%s ORDER BY account_id",(tenant,user)).fetchall()]
+    else:accounts=[None]
+    query,fields=LIST_SQL[path]
+    rows=[]
+    for account in accounts:
+        with _authorized_transaction(pool,user,tenant,"audit.read" if path=="/ui/audit" else "message.read",account) as conn:
+            args=(tenant,after,after,limit+1) if path=="/ui/audit" else (tenant,account,account,after,after,limit+1)
+            rows.extend(conn.execute(query,args).fetchall())
+            rows=sorted(rows,key=lambda row:row[0])[:limit+1]
+    next_cursor=None
+    if len(rows)>limit:
+        key=rows[limit-1][0]
+        next_cursor=str(key)+"."+cursor_signature(pepper,user,tenant,role,path,key)
+    return [dict(zip(fields,row)) for row in rows[:limit]],next_cursor
+
+@router.get("/api/v1/ui/accounts")
+@router.get("/api/v1/ui/dialogs")
+@router.get("/api/v1/ui/queues")
+@router.get("/api/v1/ui/audit")
+def api_list(request:Request):
+    try:
+        user,tenant,members=auth.principal(config(request)[0],request.cookies.get(COOKIE))
+        if tenant is None:return api_response(status=403,code="tenant_required",message="Выберите организацию")
+        items,cursor=list_page(request,user,tenant,members.get(tenant),request.url.path.replace("/api/v1/ui","/ui",1))
+        return api_response({"items":items,"next_cursor":cursor})
+    except auth.AuthError:return api_response(status=401,code="unauthenticated",message="Требуется вход")
+    except AccessDenied:return api_response(status=403,code="forbidden",message="Недостаточно прав")
+    except ValueError:return api_response(status=422,code="invalid_page",message="Недействительный курсор или лимит")
+    except (DatabaseError,PoolTimeout):return api_response(status=503,code="unavailable",message="Повторите позже")
