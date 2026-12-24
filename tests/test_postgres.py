@@ -1450,3 +1450,23 @@ def test_bitrix_expiry_installation_scope(db,delivery_case):
         assert conn.execute("SELECT status FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("uncertain",)
         assert conn.execute("SELECT status FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,other_mid)).fetchone()==("processing",)
     assert claim(pool,service,t,other_i) is None
+
+
+def test_bitrix_materialize_enqueue(db,line_case):
+    from backend.queue import receive
+    from backend.connectors.telegram_ingress import materialize_telegram
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    payload={"update_id":123,"message":{"message_id":456,"from":{"id":789},"chat":{"id":123},"date":1700000000,"text":"hello"}}
+    event,created=receive(pool,service,t,account,"telegram","123",payload,telegram_webhook=True)
+    assert created
+    mid=materialize_telegram(pool,service,t,event)
+    assert mid is not None
+    assert materialize_telegram(pool,service,t,event) is None
+    with psycopg.connect(db[0]) as conn:
+        for _ in range(2):
+            conn.execute("""INSERT INTO bitrix_delivery(tenant_id,message_id)
+                SELECT m.tenant_id,m.id FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id
+                WHERE m.tenant_id=%s AND a.provider='telegram' AND m.direction='inbound' AND m.inbound_provider_message_id IS NOT NULL AND m.inbound_sender_id IS NOT NULL AND m.inbound_sent_at IS NOT NULL
+                ON CONFLICT (tenant_id,message_id) DO NOTHING""",(t,))
+        assert conn.execute("SELECT message_id,status FROM bitrix_delivery WHERE tenant_id=%s",(t,)).fetchall()==[(mid,"blocked")]
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()[0]==0
