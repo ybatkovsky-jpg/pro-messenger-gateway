@@ -111,8 +111,8 @@ def receive_replies(pool,service,tenant,installation,ring,client,handler,parsed)
         secret=json.loads(ring.decrypt(tenant,installation,"bitrix24",*row[3:]))["application_token"]
         if auth.get("domain")!=row[0] or auth.get("member_id")!=row[1] or auth.get("client_endpoint")!="https://"+row[0]+"/rest/" or auth.get("server_endpoint") not in {"https://oauth.bitrix.info/rest/","https://oauth.bitrix24.tech/rest/"} or not hmac.compare_digest(secret.encode(),auth.get("application_token","").encode()):
             raise BitrixError("event rejected")
-        route=conn.execute("""SELECT account_id,id FROM bitrix_line WHERE tenant_id=%s AND installation_id=%s AND line_id=%s AND connector_id=%s
-            AND provider='telegram' AND enabled AND active FOR SHARE""",(tenant,installation,line,connector)).fetchone()
+        route=conn.execute("""SELECT b.account_id,b.id FROM bitrix_line b JOIN channel_account a ON a.tenant_id=b.tenant_id AND a.id=b.account_id AND a.active WHERE b.tenant_id=%s AND b.installation_id=%s AND b.line_id=%s AND b.connector_id=%s
+            AND b.provider='telegram' AND b.enabled AND b.active FOR SHARE OF a,b""",(tenant,installation,line,connector)).fetchone()
         if not route:
             raise BitrixError("event rejected")
         account=route[0]
