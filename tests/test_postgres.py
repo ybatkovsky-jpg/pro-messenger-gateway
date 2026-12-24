@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 5]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 6]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 5
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 6
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"006_failure.sql"
+    p=tmp_path/"007_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='006_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='007_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -549,3 +549,40 @@ def test_consent_rls_and_rollback(db,seeded,identities,monkeypatch):
             for statement in ("DELETE FROM consent","TRUNCATE consent","UPDATE consent SET source='written'"):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                     conn.execute(statement)
+
+
+@pytest.mark.parametrize("status,expected",[(200,"accepted"),(429,"pending"),(503,"pending"),(400,"failed"),(401,"failed"),(403,"failed"),(404,"failed"),(0,"uncertain")])
+def test_telegram_outbound(db,status,expected):
+    import httpx
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.credentials import Keyring,store
+    from backend.auth import send_message
+    t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'telegram')",(t,))
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','bot')",(t,account))
+        conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'12345')",(t,account,chat))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    token=("123:"+secrets.token_hex(16)).encode()
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        assert request.url.path.endswith("/sendMessage")
+        if status==0:
+            raise httpx.ReadTimeout("fake timeout",request=request)
+        return httpx.Response(status,json={"ok":status==200,"result":{"message_id":42},"parameters":{"retry_after":120}})
+    with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
+        store(pool,owner,t,account,"telegram",ring,token)
+        mid=send_message(pool,owner,t,account,chat,"hello","telegram-test")
+        client=TelegramClient(httpx.MockTransport(handler))
+        assert work_telegram_once(pool,service,t,ring,client)
+        with psycopg.connect(db[0]) as conn:
+            row=conn.execute("SELECT status,provider_message_id,attempts,next_attempt_at>now()+interval '110 seconds' FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()
+            assert row[:3]==(expected,"42" if status==200 else None,1)
+            if status==429:
+                assert row[3]
+        assert not work_telegram_once(pool,service,t,ring,client)
+        assert len(calls)==1
