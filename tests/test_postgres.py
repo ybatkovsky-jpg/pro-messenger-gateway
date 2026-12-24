@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 15]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 18]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 15
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 18
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"016_failure.sql"
+    p=tmp_path/"019_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='016_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='019_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2451,3 +2451,133 @@ def test_crm_permission_matrix(db,delivery_case,role,assigned,active,can_request
     else:
         with pytest.raises(AccessDenied):claim(pool,actor,t,i)
     with pytest.raises(AccessDenied):read_bindings(pool,actor,foreign,account)
+
+
+def test_browser_auth_grants_and_session(db,delivery_case):
+    from backend.browser_auth import anonymous,login,principal,logout,AuthError
+    from backend.provision_browser import provision
+    from psycopg_pool import ConnectionPool
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,"owner-"+owner.hex,"long-test-password")
+        with pytest.raises(ValueError):provision(conn,service,"service-"+service.hex,"long-test-password")
+    with psycopg.connect(db[1]) as conn:
+        for table in ("login_credential","browser_session","login_throttle","auth_audit"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM "+table)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM browser_memberships(%s)",(owner,))
+    with browser_login_pool(db) as browser:
+        with browser.connection() as conn:
+            current,session,superuser,bypass=conn.execute("SELECT current_user,session_user,rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user").fetchone()
+            assert current==session and current.startswith("gateway_browser_test_")
+            assert not superuser and not bypass
+            assert conn.execute("SELECT pg_has_role(current_user,'gateway_runtime','MEMBER')").fetchone()==(False,)
+            assert conn.execute("SELECT pg_has_role(current_user,'gateway_browser_auth','MEMBER')").fetchone()==(True,)
+            for table in ("membership","app_user","message","encrypted_credential"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM "+table)
+            assert conn.execute("SELECT * FROM browser_memberships(%s)",(service,)).fetchall()==[]
+        token,csrf=anonymous(browser)
+        new,newcsrf=login(browser,token,csrf,"owner-"+owner.hex,"long-test-password","127.0.0.1",b"test-pepper")
+        assert new!=token and newcsrf!=csrf
+        with pytest.raises(AuthError):principal(browser,token)
+        assert principal(browser,new)[:2]==(owner,t)
+        with pytest.raises(AuthError):logout(browser,new,csrf)
+        logout(browser,new,newcsrf)
+        with pytest.raises(AuthError):principal(browser,new)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM auth_audit WHERE user_id=%s AND action IN ('login','logout')",(owner,)).fetchone()[0]==2
+
+
+@contextmanager
+def browser_login_pool(db):
+    name="gateway_browser_test_"+uuid4().hex
+    password=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0],autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_browser_auth").format(sql.Identifier(name),sql.Literal(password)))
+        try:
+            with ConnectionPool(make_conninfo(db[0],user=name,password=password),min_size=1,max_size=8) as pool:
+                yield pool
+        finally:
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+
+
+@pytest.mark.parametrize("column,age",[("created_at","8 hours"),("last_seen_at","30 minutes"),("revoked_at","0 seconds")])
+def test_browser_session_expiry(db,delivery_case,column,age):
+    from backend.browser_auth import anonymous,login,principal,digest,AuthError
+    from backend.provision_browser import provision
+    case,_=delivery_case
+    _,t,_,owner,*_=case
+    name="expiry-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        token,csrf=anonymous(browser)
+        token,csrf=login(browser,token,csrf,name,"long-test-password","127.0.0.1",secrets.token_bytes(32))
+        assert principal(browser,token)[:2]==(owner,t)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute(sql.SQL("UPDATE browser_session SET {}=clock_timestamp()-%s::interval WHERE verifier=%s").format(sql.Identifier(column)),(age,digest(token)))
+        with pytest.raises(AuthError):principal(browser,token)
+
+def test_browser_tenant_rotation_and_reset(db,delivery_case):
+    from backend.browser_auth import anonymous,login,principal,switch,AuthError,digest
+    from backend.provision_browser import provision
+    case,_=delivery_case
+    _,t,foreign,owner,*_=case
+    name="rotation-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(foreign,owner))
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        token,csrf=anonymous(browser)
+        token,csrf=login(browser,token,csrf,name,"long-test-password","127.0.0.1",secrets.token_bytes(32))
+        assert principal(browser,token)[1] is None
+        new,newcsrf=switch(browser,token,csrf,t)
+        assert new!=token and newcsrf!=csrf
+        with pytest.raises(AuthError):principal(browser,token)
+        assert principal(browser,new)[:2]==(owner,t)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT count(DISTINCT created_at) FROM browser_session WHERE verifier IN (%s,%s)",(digest(token),digest(new))).fetchone()[0]==1
+            conn.execute("UPDATE membership SET active=false WHERE tenant_id=%s AND user_id=%s",(t,owner))
+        with pytest.raises(AuthError):principal(browser,new)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE membership SET active=true WHERE tenant_id=%s AND user_id=%s",(t,owner))
+            provision(conn,owner,name,"changed-test-password")
+        with pytest.raises(AuthError):principal(browser,new)
+
+
+def test_audit_chronological_equal_timestamp(db,delivery_case):
+    from backend.browser_ui import list_page
+    from types import SimpleNamespace
+    from starlette.datastructures import QueryParams
+    case,_=delivery_case
+    pool,t,foreign,owner,*_=case
+    with psycopg.connect(db[0]) as conn:
+        for _ in range(7):
+            conn.execute("INSERT INTO audit_event(tenant_id,id,actor_id,action,target_id,result,request_id,created_at) VALUES (%s,%s,%s,'account.manage',%s,'success',%s,'2020-01-01T00:00:00Z')",(t,uuid4(),owner,uuid4(),uuid4()))
+        expected=[r[0] for r in conn.execute("SELECT id FROM audit_event WHERE tenant_id=%s ORDER BY created_at DESC,id DESC",(t,)).fetchall()]
+    app=SimpleNamespace(state=SimpleNamespace(browser_config=(None,pool,"https://test",b"test-pepper")))
+    cursor=None
+    seen=[]
+    while True:
+        params={"limit":"2"}
+        if cursor:params["cursor"]=cursor
+        request=SimpleNamespace(app=app,query_params=QueryParams(params))
+        items,cursor=list_page(request,owner,t,"owner","/ui/audit")
+        seen.extend(x["id"] for x in items)
+        if not cursor:break
+        assert len(seen)<=len(expected)
+        with pytest.raises(ValueError):list_page(SimpleNamespace(app=app,query_params=QueryParams({"cursor":cursor})),owner,foreign,"owner","/ui/audit")
+    assert seen==expected
+
+
+def test_anonymous_cleanup(db):
+    from backend.browser_auth import anonymous,digest
+    with browser_login_pool(db) as browser:
+        old,_=anonymous(browser)
+        fresh,_=anonymous(browser)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE browser_session SET last_seen_at=clock_timestamp()-interval '31 minutes' WHERE verifier=%s",(digest(old),))
+        anonymous(browser)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(old),)).fetchone()[0]==0
+            assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(fresh),)).fetchone()[0]==1
