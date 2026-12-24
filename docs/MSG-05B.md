@@ -23,3 +23,6 @@ Setup service and tests, terminal revoke transaction, reactive reply service and
 
 ## B.6 checkpoint
 Product 939492eb92802fbcd6e84faf508ec599982176e1. Unified CSRF/principal lookup, authenticated GET login preservation, explicit HTTPS trusted host and two boundary tests. Session lock ends before business operation; concurrent logout/switch semantics still require acceptance. Proxy deployment configuration not verified. Full real-PG matrix, throttle concurrency, resolver ownership/grants, browser accessibility, Bitrix/CRM fencing and two local runs remain OPEN. Expected 314 tests, not measured. Draft PR19, merge HOLD.
+
+## Final owner acceptance — MVP candidate only
+Owner accepted exact HEAD 612ff82a6a108b52212e0b0f76a4ce9c4fb3fa65; push CI 51609746252 and PR CI 51609754583 independently verified success. Owner reported two PostgreSQL 16 runs 325/325 each. Revoke test correction 8b26f83 (job[0][0]). PR #19 merged be95944455a96227390c0f81109dad990ab7a4a5. Evidence limits explicitly deferred to MSG-09: replay positively fail-closed, no fabricated proof; actual browser keyboard/zoom/contrast/reduced-motion evidence; deployed proxy perimeter validation. Remaining full role/edge and session concurrency evidence must be revisited in MSG-09. Not production-ready; live and production HOLD.

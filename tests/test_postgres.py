@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 20]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 22]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 20
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 22
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"021_failure.sql"
+    p=tmp_path/"023_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='021_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='023_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -675,7 +675,8 @@ def test_telegram_claim_filter(db,telegram_case):
         conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'other')",(t,other,chat))
     mid=send_message(pool,owner,t,other,chat,"hello","other-provider")
     assert claim(pool,service,t,telegram_only=True) is None
-    assert claim(pool,service,t)[0]==mid
+    assert claim(pool,service,t) is None
+    assert claim(pool,service,t,max_only=True)[0]==mid
 
 def test_telegram_retry_exhaustion(db,telegram_case):
     import httpx
@@ -739,7 +740,7 @@ def test_telegram_webhook_ingress(db):
         with psycopg.connect(db[0]) as conn:
             event,stored=conn.execute("SELECT id,payload FROM inbox_event WHERE tenant_id=%s",(t,)).fetchone()
             assert stored==payload
-        with pytest.raises(ValueError,match="telegram ingress"):
+        with pytest.raises(ValueError,match="provider ingress materializer"):
             materialize(pool,user,t,event,a,uuid4(),"hello")
         mid=materialize_telegram(pool,user,t,event)
         assert mid and materialize_telegram(pool,user,t,event) is None
@@ -2815,3 +2816,132 @@ def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
             assert post("accounts/"+str(account)+"/revoke",{"confirmation":"revoke","request_key":str(uuid4())}).status_code==(200 if role in ("owner","admin") else 403)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT count(*) FROM message WHERE tenant_id=%s AND direction='outbound'",(t,)).fetchone()[0]==int(allowed)
+
+
+@pytest.mark.parametrize('http_status,expected',[(200,'accepted'),(400,'failed'),(401,'failed'),(403,'failed'),(429,'uncertain'),(500,'uncertain'),(503,'uncertain'),(None,'uncertain')])
+def test_max_roundtrip(db,http_status,expected):
+    import hashlib
+    import httpx
+    from backend.credentials import Keyring,store
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_ingress import ingest,materialize_max
+    from backend.connectors.max_worker import work_max_once
+    from backend.auth import reactive_reply
+    from backend.queue import claim
+    from backend.account_lifecycle import revoke_account
+    from fastapi import HTTPException
+    t,account,owner,opaque=[uuid4() for _ in range(4)]
+    secret=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX test')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','99')",(t,account))
+    service=service_identity(db,t)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO max_installation(opaque_id,tenant_id,account_id,service_user_id,secret_hash,bot_id) VALUES (%s,%s,%s,%s,%s,99)",(opaque,t,account,service,hashlib.sha256(secret.encode()).digest()))
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    payload={"update_type":"message_created","message":{"body":{"mid":"mid.in","text":"hello"},"sender":{"user_id":12,"is_bot":False},"recipient":{"chat_id":34},"timestamp":1700000000000}}
+    with ConnectionPool(db[1],min_size=2,max_size=4) as pool:
+        store(pool,owner,t,account,"max",ring,b"test-token")
+        barrier=Barrier(2)
+        def receive():
+            barrier.wait(timeout=10)
+            return ingest(pool,opaque,secret,payload)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures=[ex.submit(receive) for _ in range(2)]
+            assert sorted(f.result(timeout=20) for f in futures)==["accepted","duplicate"]
+        with tenant_transaction(pool,t) as conn:
+            event=conn.execute("SELECT id FROM inbox_event WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()[0]
+        mid=materialize_max(pool,service,t,event)
+        assert mid and materialize_max(pool,service,t,event) is None
+        with tenant_transaction(pool,t) as conn:
+            conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+            assert conn.execute("SELECT count(*) FROM bitrix_delivery WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+        reply,created=reactive_reply(pool,owner,t,account,conv,"reply",uuid4())
+        assert created and claim(pool,service,t) is None and claim(pool,service,t,telegram_only=True) is None
+        calls=[]
+        def handler(req):
+            calls.append(req.url.host)
+            if http_status is None:raise httpx.ReadTimeout("mock timeout")
+            return httpx.Response(http_status,json={"message":{"body":{"mid":"mid.out"}}})
+        client=MaxClient(httpx.MockTransport(handler))
+        assert work_max_once(pool,service,t,ring,client)
+        assert not work_max_once(pool,service,t,ring,client)
+        assert calls==["platform-api2.max.ru"]
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT status,provider_message_id FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==(expected,"mid.out" if expected=="accepted" else None)
+        payload["message"]["body"]["text"]="changed"
+        assert ingest(pool,opaque,secret,payload)=="conflict"
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM max_conflict WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+        assert revoke_account(pool,owner,t,account,uuid4())
+        with pytest.raises(HTTPException) as exc:ingest(pool,opaque,secret,payload)
+        assert exc.value.status_code==404
+
+
+def test_max_provision_atomic(db):
+    from backend.max_provision import provision
+    from backend.credentials import Keyring,load
+    t,foreign,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX provision'),(%s,'foreign')",(t,foreign))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    outsider=service_identity(db,foreign)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    secret=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0]) as conn:
+        with pytest.raises(ValueError):
+            provision(conn,t,owner,outsider,99,b"test-token",secret,ring)
+        account,opaque=provision(conn,t,owner,service,99,b"test-token",secret,ring)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            provision(conn,t,owner,service,99,b"other-token",secret,ring)
+        for table in ("channel_account","encrypted_credential","max_installation"):
+            assert conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+        with pytest.raises(RuntimeError):
+            with conn.transaction():
+                provision(conn,t,owner,service,100,b"rollback-token",secret,ring)
+                raise RuntimeError("rollback probe")
+        assert conn.execute("SELECT count(*) FROM channel_account WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+    with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
+        assert load(pool,service,t,account,"max",ring)==b"test-token"
+        from backend.auth import AccessDenied
+        with pytest.raises(AccessDenied):
+            load(pool,outsider,t,account,"max",ring)
+        with tenant_transaction(pool,foreign) as conn:
+            assert conn.execute("SELECT count(*) FROM encrypted_credential WHERE account_id=%s",(account,)).fetchone()==(0,)
+
+
+def test_max_concurrent_claim_finish(db):
+    from backend.queue import claim,finish
+    t,account,chat=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX race')",(t,))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','101')",(t,account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,account,chat))
+        for _ in range(3):
+            mid=uuid4()
+            conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound',%s,'reply')",(t,account,chat,mid,str(mid)))
+            conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(t,mid))
+    service=service_identity(db,t)
+    with ConnectionPool(db[1],min_size=4,max_size=4) as pool:
+        barrier=Barrier(4)
+        def run():
+            barrier.wait(timeout=10)
+            return claim(pool,service,t,max_only=True)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            jobs=[j for j in ex.map(lambda _:run(),range(4)) if j]
+        assert 1<=len(jobs)<=2
+        assert len({j[0] for j in jobs})==len(jobs)
+        barrier=Barrier(2)
+        def complete():
+            barrier.wait(timeout=10)
+            return finish(pool,service,t,jobs[0],"accepted",provider_message_id="mid.race")
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert sorted(ex.map(lambda _:complete(),range(2)))==[False,True]
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM delivery_attempt WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
+            assert conn.execute("SELECT sum(attempts) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(len(jobs),)
