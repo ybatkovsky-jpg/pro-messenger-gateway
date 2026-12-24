@@ -2764,3 +2764,16 @@ def test_browser_throttle_concurrent_login(db):
         with psycopg.connect(db[0]) as conn:
             bucket=hmac.digest(pepper,("login:"+name).encode(),"sha256")
             assert conn.execute("SELECT failures FROM login_throttle WHERE bucket=%s",(bucket,)).fetchone()==(5,)
+
+
+def test_browser_resolver_catalog_contract(db):
+    with psycopg.connect(db[0]) as conn:
+        for signature in ("browser_memberships(uuid)","cleanup_anonymous_sessions()"):
+            row=conn.execute("""SELECT p.prosecdef,p.proconfig,r.rolname,
+                has_function_privilege('gateway_browser_auth',p.oid,'EXECUTE'),
+                has_function_privilege('gateway_runtime',p.oid,'EXECUTE'),
+                EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+                FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner WHERE p.oid=%s::regprocedure""",(signature,)).fetchone()
+            assert row[0] and any(x.replace(" ","")=="search_path=pg_catalog,public" for x in row[1])
+            assert row[2] not in ("gateway_browser_auth","gateway_runtime")
+            assert row[3:] == (True,False,False)
