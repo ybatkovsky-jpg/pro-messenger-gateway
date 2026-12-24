@@ -20,7 +20,7 @@ def subscribe(pool,user,service,tenant,installation,ring,client,handler):
         raise BitrixError("invalid handler configuration")
     reservation=uuid4()
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
-        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active'",(tenant,installation)).fetchone():
+        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' FOR SHARE",(tenant,installation)).fetchone():
             raise BitrixError("installation unavailable")
         row=conn.execute("""INSERT INTO bitrix_subscription(tenant_id,installation_id,handler_url,reservation)
             VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,installation_id) DO UPDATE SET active=false,reservation=EXCLUDED.reservation
