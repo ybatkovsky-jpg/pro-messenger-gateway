@@ -270,6 +270,7 @@ def identities(db,seeded):
             if role!="nonmember":
                 conn.execute("INSERT INTO membership VALUES (%s,%s,%s,%s)",(a,user,role if role not in ("disabled","inactive") else "operator",role!="disabled"))
         conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(b,users["nonmember"]))
+        conn.execute("INSERT INTO membership_account VALUES (%s,%s,%s)",(a,users["operator"],seeded[2]))
     return users
 
 @pytest.mark.parametrize("role,allowed",[
