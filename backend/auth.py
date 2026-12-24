@@ -64,3 +64,29 @@ def send_message(pool,user,tenant,account,conversation,body,key,*,proactive=Fals
 
 def send_proactive(pool,user,tenant,account,conversation,body,key,scope):
     return send_message(pool,user,tenant,account,conversation,body,key,proactive=True,scope=scope)
+
+
+class ReplyConflict(ValueError): pass
+
+def reactive_reply(pool,user,tenant,account,conversation,body,request_key):
+    from uuid import uuid4
+    from backend.audit import _append
+    key=str(UUID(str(request_key)))
+    if not isinstance(body,str) or not body.strip() or len(body)>4096 or "\x00" in body:
+        raise ValueError("invalid message")
+    with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
+        if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND active FOR SHARE",(tenant,account)).fetchone():
+            raise AccessDenied("account unavailable")
+        if not conn.execute("SELECT 1 FROM conversation WHERE tenant_id=%s AND account_id=%s AND id=%s FOR SHARE",(tenant,account,conversation)).fetchone():
+            raise AccessDenied("conversation unavailable")
+        mid=uuid4()
+        row=conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body)
+          VALUES (%s,%s,%s,%s,'outbound',%s,%s)
+          ON CONFLICT(tenant_id,account_id,direction,idempotency_key) DO NOTHING RETURNING id""",(tenant,account,conversation,mid,key,body)).fetchone()
+        if not row:
+            old=conn.execute("SELECT id,conversation_id,body,proactive_scope FROM message WHERE tenant_id=%s AND account_id=%s AND direction='outbound' AND idempotency_key=%s",(tenant,account,key)).fetchone()
+            if old[1:]!=(UUID(str(conversation)),body,None):raise ReplyConflict("request conflict")
+            return old[0],False
+        conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,mid))
+        _append(conn,user,tenant,"message.send",mid,request_id=UUID(key))
+        return mid,True
