@@ -2818,7 +2818,8 @@ def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
         assert conn.execute("SELECT count(*) FROM message WHERE tenant_id=%s AND direction='outbound'",(t,)).fetchone()[0]==int(allowed)
 
 
-def test_max_roundtrip(db):
+@pytest.mark.parametrize('http_status,expected',[(200,'accepted'),(400,'failed'),(401,'failed'),(403,'failed'),(429,'uncertain'),(500,'uncertain'),(503,'uncertain'),(None,'uncertain')])
+def test_max_roundtrip(db,http_status,expected):
     import hashlib
     import httpx
     from backend.credentials import Keyring,store
@@ -2862,13 +2863,14 @@ def test_max_roundtrip(db):
         calls=[]
         def handler(req):
             calls.append(req.url.host)
-            return httpx.Response(200,json={"message":{"body":{"mid":"mid.out"}}})
+            if http_status is None:raise httpx.ReadTimeout("mock timeout")
+            return httpx.Response(http_status,json={"message":{"body":{"mid":"mid.out"}}})
         client=MaxClient(httpx.MockTransport(handler))
         assert work_max_once(pool,service,t,ring,client)
         assert not work_max_once(pool,service,t,ring,client)
         assert calls==["platform-api2.max.ru"]
         with tenant_transaction(pool,t) as conn:
-            assert conn.execute("SELECT status,provider_message_id FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("accepted","mid.out")
+            assert conn.execute("SELECT status,provider_message_id FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==(expected,"mid.out" if expected=="accepted" else None)
         payload["message"]["body"]["text"]="changed"
         assert ingest(pool,opaque,secret,payload)=="conflict"
         with tenant_transaction(pool,t) as conn:
