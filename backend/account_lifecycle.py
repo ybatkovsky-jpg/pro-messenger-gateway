@@ -18,5 +18,10 @@ def revoke_account(pool,user,tenant,account,request_key):
           lease_token=NULL,lease_expires_at=NULL FROM message m
           WHERE m.tenant_id=o.tenant_id AND m.id=o.message_id AND o.tenant_id=%s AND m.account_id=%s
           AND o.status IN ('pending','processing')""",(tenant,account))
+        for table in ("bitrix_delivery","bitrix_receipt"):
+            conn.execute("UPDATE "+table+" d SET status=CASE WHEN d.status='processing' THEN 'uncertain' ELSE 'failed' END,lease_token=NULL,lease_expires_at=NULL FROM message m WHERE m.tenant_id=d.tenant_id AND m.id=d.message_id AND d.tenant_id=%s AND m.account_id=%s AND d.status IN ('blocked','pending','processing')",(tenant,account))
+        conn.execute("""UPDATE crm_operation o SET status=CASE WHEN o.status='processing' THEN 'uncertain' ELSE 'failed' END,lease_token=NULL,lease_expires_at=NULL
+          FROM crm_binding b WHERE b.tenant_id=o.tenant_id AND b.id=o.binding_id AND o.tenant_id=%s AND b.account_id=%s AND o.status IN ('pending','processing')""",(tenant,account))
+        conn.execute("UPDATE inbox_event SET status='failed' WHERE tenant_id=%s AND account_id=%s AND status='pending'",(tenant,account))
         _append(conn,user,tenant,"account.manage",account,request_id=key)
         return True
