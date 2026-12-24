@@ -49,6 +49,8 @@ def create_account(pool,user,tenant,account,provider,external_id):
 def send_message(pool,user,tenant,account,conversation,body,key,*,proactive=False,scope=None):
     from uuid import uuid4
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
+        if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND active FOR SHARE",(tenant,account)).fetchone():
+            raise AccessDenied("account inactive")
         if proactive:
             from backend.consent import _require_for_conversation
             _require_for_conversation(conn,tenant,account,conversation,scope)
