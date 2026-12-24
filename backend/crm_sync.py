@@ -8,6 +8,7 @@ class LostLease(Exception):pass
 
 def claim(pool,user,tenant,installation):
     with _authorized_transaction(pool,user,tenant,"crm.sync") as conn:
+        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' FOR SHARE",(tenant,installation)).fetchone():return None
         expired=conn.execute("""UPDATE crm_operation o SET status='uncertain',lease_token=NULL,lease_expires_at=NULL
           FROM crm_binding b WHERE o.tenant_id=%s AND b.tenant_id=o.tenant_id AND b.id=o.binding_id AND b.installation_id=%s
           AND o.status='processing' AND o.lease_expires_at<=clock_timestamp() RETURNING o.id""",(tenant,installation)).fetchall()
@@ -25,6 +26,7 @@ def claim(pool,user,tenant,installation):
 
 def _locked(conn,tenant,installation,job,client):
     oid,token=job
+    if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' AND domain=%s FOR SHARE",(tenant,installation,client._domain)).fetchone():raise LostLease()
     row=conn.execute("""SELECT o.binding_id,b.identity_id,b.entity_type,o.contact_fields,o.entity_fields,
        c.origin_key,c.crm_contact_id,c.create_intent,b.origin_key,b.crm_entity_id,b.create_intent,o.attempts
        FROM crm_operation o JOIN crm_binding b ON b.tenant_id=o.tenant_id AND b.id=o.binding_id
