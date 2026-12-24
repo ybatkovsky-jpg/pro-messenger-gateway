@@ -1324,3 +1324,129 @@ def test_bitrix_delivery_queue(db,line_case):
     assert claim(pool,service,t,i) is None
     with tenant_transaction(pool,foreign) as conn:
         assert conn.execute("SELECT * FROM bitrix_delivery").fetchall()==[]
+
+
+@pytest.fixture
+def delivery_case(db,line_case):
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    mid,conv=uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,account,conv))
+        conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
+            VALUES (%s,%s,%s,%s,'inbound','delivery-test','hello','456','789',to_timestamp(1700000000))""",(t,account,conv,mid))
+        conn.execute("INSERT INTO bitrix_delivery(tenant_id,message_id) VALUES (%s,%s)",(t,mid))
+        conn.execute("UPDATE bitrix_line SET active=true WHERE tenant_id=%s AND id=%s",(t,binding))
+    return line_case,mid
+
+def _delivery_success(payload):
+    import httpx
+    item=payload["MESSAGES"][0]
+    return httpx.Response(200,json={"result":{"SUCCESS":True,"DATA":{"RESULT":[{"SUCCESS":True,"message":{"id":item["message"]["id"]},"chat":{"id":item["chat"]["id"]},"session":{"ID":"1","CHAT_ID":"2"}}]}}})
+
+@pytest.mark.parametrize("kind,expected",[("success","accepted"),("429","pending"),("503","pending"),("403","failed"),("timeout","uncertain"),("malformed","uncertain"),("wrong_id","uncertain")])
+def test_bitrix_delivery_http(db,delivery_case,kind,expected,caplog):
+    import httpx,json,logging
+    from backend.connectors.bitrix_delivery import work_once
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        payload=json.loads(request.content)
+        assert payload=={"auth":auth["access_token"],"CONNECTOR":"pro_gateway_"+account.hex,"LINE":12,"MESSAGES":[{"user":{"id":"789"},"chat":{"id":"123"},"message":{"id":str(mid),"date":1700000000,"text":"hello","disable_crm":"Y"}}]}
+        if kind=="timeout":
+            raise httpx.ReadTimeout(auth["access_token"])
+        if kind=="malformed":
+            return httpx.Response(200,json={"result":True})
+        if kind=="wrong_id":
+            payload["MESSAGES"][0]["message"]["id"]="wrong"
+        if kind in ("success","wrong_id"):
+            return _delivery_success(payload)
+        return httpx.Response(int(kind),headers={"Retry-After":"30"},json={"error":auth["access_token"]})
+    client=make(handler)
+    with caplog.at_level(logging.DEBUG):
+        assert work_once(pool,service,t,i,ring,client)
+        assert not work_once(pool,service,t,i,ring,client)
+    assert len(calls)==1 and auth["access_token"] not in caplog.text
+    with psycopg.connect(db[0]) as conn:
+        status,attempts,delay=conn.execute("SELECT status,attempts,extract(epoch from next_attempt_at-now()) FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()
+        assert (status,attempts)==(expected,1)
+        if expected=="pending":
+            assert 25<delay<=30
+
+@pytest.mark.parametrize("change",["nonce","revoked","disabled","lease","line"])
+def test_bitrix_delivery_inflight_fence(db,delivery_case,change):
+    import json
+    from threading import Event
+    from backend.connectors.bitrix_delivery import work_once,claim
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    entered,release=Event(),Event()
+    def handler(request):
+        entered.set()
+        assert release.wait(10)
+        return _delivery_success(json.loads(request.content))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(work_once,pool,service,t,i,ring,make(handler))
+        try:
+            assert entered.wait(10)
+            assert executor.submit(work_once,pool,service,t,i,ring,make(lambda request:pytest.fail("duplicate HTTP"))).result(timeout=5) is False
+            with psycopg.connect(db[0]) as conn:
+                if change=="nonce":
+                    conn.execute("UPDATE bitrix_installation SET nonce=%s WHERE tenant_id=%s AND id=%s",(secrets.token_bytes(12),t,i))
+                elif change=="revoked":
+                    conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s AND id=%s",(t,i))
+                elif change=="disabled":
+                    conn.execute("UPDATE bitrix_line SET enabled=false,active=false WHERE tenant_id=%s AND id=%s",(t,binding))
+                elif change=="line":
+                    conn.execute("UPDATE bitrix_line SET line_id=13 WHERE tenant_id=%s AND id=%s",(t,binding))
+                else:
+                    conn.execute("UPDATE bitrix_delivery SET lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s AND message_id=%s",(t,mid))
+        finally:
+            release.set()
+        assert first.result(timeout=10)
+    if change=="lease":
+        assert claim(pool,service,t,i) is None
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("uncertain",)
+
+def test_bitrix_delivery_refresh(db,delivery_case):
+    import httpx,json
+    from backend.connectors.bitrix_delivery import work_once
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+    calls=[]
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path=="/oauth/token/":
+            return httpx.Response(200,json=dict(auth,access_token="new-access",refresh_token="new-refresh"))
+        payload=json.loads(request.content)
+        assert payload["auth"]=="new-access"
+        return _delivery_success(payload)
+    assert work_once(pool,service,t,i,ring,make(handler))
+    assert calls==["/oauth/token/","/rest/imconnector.send.messages"]
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("accepted",)
+
+def test_bitrix_expiry_installation_scope(db,delivery_case):
+    from backend.connectors.bitrix_delivery import claim
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    other_i,other_b,other_mid,other_conv,other_account=[uuid4() for _ in range(5)]
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("""INSERT INTO bitrix_installation(tenant_id,id,domain,member_id,status,client_id,expires_at,key_version,nonce,ciphertext)
+            SELECT tenant_id,%s,%s,%s,status,client_id,expires_at,key_version,nonce,ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s""",(other_i,str(other_i)+".bitrix24.ru",str(other_i),t,i))
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','other-bot')",(t,other_account))
+        conn.execute("INSERT INTO bitrix_line(tenant_id,id,installation_id,line_id,connector_id,account_id,active) VALUES (%s,%s,%s,13,'other',%s,true)",(t,other_b,other_i,other_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,other_account,other_conv))
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound','other','hello')",(t,other_account,other_conv,other_mid))
+        conn.execute("INSERT INTO bitrix_delivery(tenant_id,message_id) VALUES (%s,%s)",(t,other_mid))
+        for m,b in ((mid,binding),(other_mid,other_b)):
+            conn.execute("UPDATE bitrix_delivery SET binding_id=%s,status='processing',attempts=1,lease_token=%s,lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s AND message_id=%s",(b,uuid4(),t,m))
+    assert claim(pool,service,t,i) is None
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("uncertain",)
+        assert conn.execute("SELECT status FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,other_mid)).fetchone()==("processing",)
+    assert claim(pool,service,t,other_i) is None
