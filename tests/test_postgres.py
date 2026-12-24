@@ -374,6 +374,7 @@ def test_public_account_scope(db,seeded,identities):
 
 
 def test_membership_account_rls_scope(db,seeded,identities):
+    from backend.auth import _authorized_transaction
     a,b,account,chat,msg=seeded
     operator=identities["operator"]
     foreign_user=identities["nonmember"]
