@@ -43,6 +43,10 @@ def _disable(conn,user,tenant,installation):
             conn.execute("UPDATE delivery_attempt SET status='uncertain',finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",(tenant,mid,lease))
         conn.execute("UPDATE outbox SET status=%s,lease_token=NULL,lease_expires_at=NULL,last_error='installation disabled' WHERE tenant_id=%s AND message_id=%s",(outcome,tenant,mid))
         _append(conn,user,tenant,"queue.process",mid,result="failed")
+    crm_jobs=conn.execute("""UPDATE crm_operation o SET status=CASE WHEN o.status='processing' THEN 'uncertain' ELSE 'failed' END,
+        lease_token=NULL,lease_expires_at=NULL FROM crm_binding b WHERE o.tenant_id=%s AND b.tenant_id=o.tenant_id
+        AND b.id=o.binding_id AND b.installation_id=%s AND o.status IN ('pending','processing') RETURNING o.id""",(tenant,installation)).fetchall()
+    for (oid,) in crm_jobs:_append(conn,user,tenant,"crm.sync",oid,result="failed")
     conn.execute("UPDATE bitrix_installation SET status='uninstalled',uninstalled_at=clock_timestamp(),refresh_reservation=NULL WHERE tenant_id=%s AND id=%s",(tenant,installation))
     _append(conn,user,tenant,"account.manage",installation)
 

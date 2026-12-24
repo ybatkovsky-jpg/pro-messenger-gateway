@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 14]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 15]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 14
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 15
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"015_failure.sql"
+    p=tmp_path/"016_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='015_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='016_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2199,3 +2199,255 @@ def test_crm_binding_request(db,delivery_case,kind,monkeypatch):
             for action in ("DELETE FROM ","TRUNCATE "):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                     conn.execute(action+table)
+
+
+@pytest.mark.parametrize("kind",["create","reuse","conflict","timeout","visibility","retry","uninstall","expiry","rate","reconcile"])
+def test_crm_sync_worker(db,delivery_case,kind):
+    import httpx,json
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import work_once
+    from backend.connectors.crm import CRMClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    def request():
+        return request_binding(pool,owner,t,i,account,conv,uuid4(),contact_fields={"name":"Actual"},entity_fields={"title":"Project"})
+    op,bid=request()
+    calls=[]
+    remote={}
+    def handler(req):
+        entity,action=req.url.path.split(".")[-2:]
+        data=json.loads(req.content)
+        calls.append((entity,action))
+        if action=="list":
+            key=data["filter"][1][2]
+            ids=[11,12] if kind=="conflict" else [11 if entity=="contact" else 22] if kind=="reuse" else [remote[key]] if key in remote else []
+            if kind=="retry":return httpx.Response(503)
+            if kind=="rate":return httpx.Response(429,headers={"Retry-After":"120"})
+            return httpx.Response(200,json={"result":{"items":[{"id":x,"originatorId":"pro_gateway","originId":key} for x in ids]}})
+        if kind=="timeout":raise httpx.ReadTimeout("secret",request=req)
+        if kind=="reconcile" and entity=="contact":
+            remote[data["fields"]["originId"]]=11
+            raise httpx.ReadTimeout("secret",request=req)
+        if kind=="expiry":
+            with psycopg.connect(db[0]) as conn:
+                conn.execute("UPDATE crm_operation SET lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,op))
+        if kind=="uninstall":
+            from backend.connectors.bitrix_lifecycle import authorized_disable
+            assert authorized_disable(pool,owner,t,i)
+        value=11 if entity=="contact" else 22
+        remote[data["fields"]["originId"]]=value
+        return httpx.Response(200,json={"result":{"id":value}})
+    client=CRMClient(auth["domain"],"test-token",("crm",),httpx.MockTransport(handler))
+    assert work_once(pool,service,t,i,client,visibility_verified=kind!="visibility")
+    expected={"create":"accepted","reuse":"accepted","conflict":"conflict","timeout":"uncertain","visibility":"uncertain","retry":"pending","uninstall":"uncertain","expiry":"processing","rate":"pending","reconcile":"uncertain"}[kind]
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(op,)).fetchone()[0]==expected
+        if kind in ("create","reuse"):
+            assert conn.execute("SELECT crm_entity_id FROM crm_binding WHERE id=%s",(bid,)).fetchone()[0]==22
+    if kind in ("timeout","reconcile"):
+        second,_=request()
+        assert work_once(pool,service,t,i,client,visibility_verified=True)
+        assert calls.count(("contact","add"))==1
+        if kind=="reconcile":
+            with tenant_transaction(pool,t) as conn:
+                assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(second,)).fetchone()[0]=="accepted"
+    if kind=="reuse":assert all(action=="list" for _,action in calls)
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM crm_operation").fetchall()==[]
+
+
+def test_crm_concurrent_intent(db,delivery_case):
+    import httpx,json,threading
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import work_once
+    from backend.connectors.crm import CRMClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    def request():
+        return request_binding(pool,owner,t,i,account,conv,uuid4(),contact_fields={"name":"Actual"},entity_fields={"title":"Project"})
+    first,bid=request()
+    second,_=request()
+    entered=threading.Event()
+    release=threading.Event()
+    calls=[]
+    remote={}
+    def handler(req):
+        entity,action=req.url.path.split(".")[-2:]
+        data=json.loads(req.content)
+        if action=="list":
+            key=data["filter"][1][2]
+            items=[{"id":remote[key],"originatorId":"pro_gateway","originId":key}] if key in remote else []
+            return httpx.Response(200,json={"result":{"items":items}})
+        calls.append(entity)
+        if entity=="contact":
+            entered.set()
+            assert release.wait(10)
+        value=11 if entity=="contact" else 22
+        remote[data["fields"]["originId"]]=value
+        return httpx.Response(200,json={"result":{"id":value}})
+    def work():
+        return work_once(pool,service,t,i,CRMClient(auth["domain"],"test-token",("crm",),httpx.MockTransport(handler)),visibility_verified=True)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        a=ex.submit(work)
+        try:
+            assert entered.wait(10)
+            assert ex.submit(work).result(timeout=10)
+        finally:release.set()
+        assert a.result(timeout=10)
+    assert calls==["contact","deal"]
+    third,_=request()
+    assert work()
+    assert calls==["contact","deal"]
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(third,)).fetchone()[0]=="accepted"
+
+
+def test_crm_sync_populated_rls(db,delivery_case):
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import claim
+    from backend.auth import AccessDenied
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    op,bid=request_binding(pool,owner,t,i,account,conv,uuid4())
+    with pytest.raises(AccessDenied):claim(pool,owner,t,i)
+    tables=("crm_identity","crm_binding","crm_operation")
+    with tenant_transaction(pool,t) as conn:
+        for table in tables:
+            assert conn.execute("SELECT count(*) FROM "+table).fetchone()[0]==1
+            assert conn.execute("UPDATE "+table+" SET id=id").rowcount==1
+    for context in (None,foreign):
+        with pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",("" if context is None else str(context),))
+                for table in tables:
+                    assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+                    assert conn.execute("UPDATE "+table+" SET id=id WHERE tenant_id=%s",(t,)).rowcount==0
+                inserts=[
+                    ("INSERT INTO crm_identity(tenant_id,id,installation_id,account_id,external_subject_id,origin_key) VALUES (%s,%s,%s,%s,'999',%s)",(t,uuid4(),i,account,uuid4())),
+                    ("INSERT INTO crm_binding(tenant_id,id,installation_id,account_id,conversation_id,identity_id,origin_key) VALUES (%s,%s,%s,%s,%s,%s,%s)",(t,uuid4(),i,account,conv,uuid4(),uuid4())),
+                    ("INSERT INTO crm_operation(tenant_id,id,binding_id,request_key) VALUES (%s,%s,%s,%s)",(t,uuid4(),bid,uuid4()))]
+                for sql,args in inserts:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute(sql,args)
+                for table in tables:
+                    for action in ("DELETE FROM ","TRUNCATE "):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute(action+table)
+
+
+@pytest.mark.parametrize("stage",["contact","deal"])
+def test_crm_expired_concurrent_create(db,delivery_case,stage):
+    import httpx,json,threading
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import work_once
+    from backend.connectors.crm import CRMClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    def request():
+        return request_binding(pool,owner,t,i,account,conv,uuid4(),contact_fields={"name":"Actual"},entity_fields={"title":"Project"})
+    first,bid=request()
+    entered=threading.Event()
+    release=threading.Event()
+    calls=[]
+    remote={}
+    def handler(req):
+        entity,action=req.url.path.split(".")[-2:]
+        data=json.loads(req.content)
+        if action=="list":
+            key=data["filter"][1][2]
+            items=[{"id":remote[key],"originatorId":"pro_gateway","originId":key}] if key in remote else []
+            return httpx.Response(200,json={"result":{"items":items}})
+        calls.append(entity)
+        if entity==stage:
+            entered.set()
+            assert release.wait(10)
+        value=11 if entity=="contact" else 22
+        remote[data["fields"]["originId"]]=value
+        return httpx.Response(200,json={"result":{"id":value}})
+    def work():
+        return work_once(pool,service,t,i,CRMClient(auth["domain"],"test-token",("crm",),httpx.MockTransport(handler)),visibility_verified=True)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        a=ex.submit(work)
+        try:
+            assert entered.wait(10)
+            with psycopg.connect(db[0]) as conn:
+                conn.execute("UPDATE crm_operation SET lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,first))
+            second,_=request()
+            assert ex.submit(work).result(timeout=10)
+        finally:release.set()
+        assert a.result(timeout=10)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,lease_token FROM crm_operation WHERE id=%s",(first,)).fetchone()==("uncertain",None)
+        assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(second,)).fetchone()==("uncertain",)
+        assert conn.execute("SELECT create_intent,crm_contact_id FROM crm_identity").fetchone()==(True,None if stage=="contact" else 11)
+        assert conn.execute("SELECT create_intent,crm_entity_id FROM crm_binding").fetchone()==(stage=="deal",None)
+    third,_=request()
+    assert work()
+    assert calls==["contact","deal"]
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(third,)).fetchone()==("accepted",)
+        assert conn.execute("SELECT status FROM crm_operation WHERE id=%s",(first,)).fetchone()==("uncertain",)
+
+
+@pytest.mark.parametrize("role,assigned,active,can_request,can_read,can_sync",[
+    ("owner",False,True,True,True,False),
+    ("admin",False,True,True,True,False),
+    ("operator",True,True,True,True,False),
+    ("operator",False,True,False,False,False),
+    ("auditor",False,True,False,True,False),
+    ("service",False,True,False,True,True),
+    ("owner",False,False,False,False,False),
+    (None,False,True,False,False,False)])
+def test_crm_permission_matrix(db,delivery_case,role,assigned,active,can_request,can_read,can_sync):
+    from backend.crm_binding import request_binding,read_bindings,BindingConflict
+    from backend.crm_sync import claim
+    from backend.auth import AccessDenied
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    actor=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+        conn.execute("INSERT INTO app_user(id,active) VALUES (%s,%s)",(actor,active))
+        if role:
+            conn.execute("INSERT INTO membership(tenant_id,user_id,role,active) VALUES (%s,%s,%s,true)",(t,actor,role))
+        if assigned:
+            conn.execute("INSERT INTO membership_account(tenant_id,user_id,account_id) VALUES (%s,%s,%s)",(t,actor,account))
+    key=uuid4()
+    def request(fields=None):
+        return request_binding(pool,actor,t,i,account,conv,key,contact_fields=fields or {"name":"Actual"},entity_fields={"title":"Project"})
+    if can_request:
+        result=request()
+        assert request()==result
+        with pytest.raises(BindingConflict):request({"name":"Changed"})
+        with pytest.raises(ValueError):request({"phone":"invented"})
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT contact_fields,entity_fields FROM crm_operation WHERE id=%s",(result[0],)).fetchone()==({"name":"Actual"},{"title":"Project"})
+    else:
+        with pytest.raises(AccessDenied):request()
+    if can_read:assert len(read_bindings(pool,actor,t,account))==int(can_request)
+    else:
+        with pytest.raises(AccessDenied):read_bindings(pool,actor,t,account)
+    if can_sync:
+        request_binding(pool,owner,t,i,account,conv,uuid4())
+        assert claim(pool,actor,t,i)
+    else:
+        with pytest.raises(AccessDenied):claim(pool,actor,t,i)
+    with pytest.raises(AccessDenied):read_bindings(pool,actor,foreign,account)
