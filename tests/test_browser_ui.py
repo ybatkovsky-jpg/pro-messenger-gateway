@@ -98,3 +98,21 @@ def test_mutation_forms_escape_and_csrf():
     assert 'name="confirmation" value="revoke" required' in html
     assert 'name="body" required maxlength="4096"' in html
     assert "Повторная отправка недоступна" in html
+
+
+def test_trusted_host_boundary():
+    app=create_app(browser_config=(None,None,"https://testserver",b"pepper"))
+    client=TestClient(app,base_url="https://testserver")
+    assert client.get("/health").status_code==200
+    assert client.get("/health",headers={"Host":"evil.example","X-Forwarded-Host":"testserver"}).status_code==400
+
+def test_mutation_principal_passes_csrf(monkeypatch):
+    from backend.browser_ui import mutation_principal
+    from types import SimpleNamespace
+    user,tenant=uuid4(),uuid4()
+    def principal(pool,token,csrf=None):
+        assert token=="session" and csrf=="proof"
+        return user,tenant,{tenant:"owner"}
+    monkeypatch.setattr(auth,"principal",principal)
+    request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(browser_config=(None,None,"https://testserver",b"pepper"))),cookies={"__Host-gateway_session":"session"})
+    assert mutation_principal(request,"proof")== (user,tenant,"owner")
