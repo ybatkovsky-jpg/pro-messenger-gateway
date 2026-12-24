@@ -2807,6 +2807,12 @@ def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
             headers={"Origin":"https://testserver","X-CSRF-Token":client.cookies.get("__Host-gateway_csrf")}
             def post(path,data):return client.post("/api/v1/ui/"+path,json=data,headers=headers)
             allowed=role in ("owner","admin") or assigned
+            ai_allowed=allowed or role=="auditor"
+            assert client.get("/api/v1/ui/ai/"+str(account)+"/drafts").status_code==(200 if ai_allowed else 403)
+            if role=="operator":
+                assert client.get("/api/v1/ui/ai/"+str(uuid4())+"/drafts").status_code==403
+            for op,data in (("approve",{"body_hash":"0"*64,"request_key":str(uuid4())}),("reject",{"body_hash":"0"*64,"request_key":str(uuid4())}),("edit",{"body":"test"}),("handoff",{"enabled":"true"}),("opt-out",{"enabled":"true"})):
+                assert post("ai/"+str(account)+"/"+str(uuid4())+"/"+op,data).status_code==(409 if allowed else 403)
             response=post("dialogs/"+str(conv)+"/messages",{"body":"matrix reply","request_key":str(uuid4())})
             assert response.status_code==(202 if allowed else 403 if role=="auditor" else 404)
             assert post("dialogs/"+str(uuid4())+"/messages",{"body":"foreign","request_key":str(uuid4())}).status_code==(403 if role=="auditor" else 404)
