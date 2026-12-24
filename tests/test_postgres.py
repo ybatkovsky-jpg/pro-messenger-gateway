@@ -10,7 +10,22 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool
 from backend.migrate import migrate
-from backend.tenant import tenant_transaction
+from contextlib import contextmanager
+@contextmanager
+def tenant_transaction(pool,tenant):
+    # Test-only fixture/oracle access, never application code.
+    with pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(tenant),))
+            yield conn
+
+def service_identity(db,tenant):
+    user=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(user,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'service',true)",(tenant,user))
+    return user
+
 
 DSN = os.getenv("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DSN, reason="real PostgreSQL DSN required")
@@ -131,11 +146,12 @@ def test_no_context_and_pool_reuse(db,seeded):
 def test_queue_atomic_and_concurrent(db,seeded):
     from backend.queue import receive, materialize, PayloadConflict
     a,b,account,chat,msg=seeded
+    user=service_identity(db,a)
     with ConnectionPool(db[1],min_size=2,max_size=4) as pool:
         barrier=Barrier(2)
         def run():
             barrier.wait(timeout=10)
-            return receive(pool,a,account,"telegram","event-queue",{"text":"hello"})
+            return receive(pool,user,a,account,"telegram","event-queue",{"text":"hello"})
         with ThreadPoolExecutor(max_workers=2) as ex:
             futures=[ex.submit(run) for _ in range(2)]
             results=[f.result(timeout=30) for f in futures]
@@ -143,29 +159,29 @@ def test_queue_atomic_and_concurrent(db,seeded):
         event=results[0][0]
         assert event==results[1][0]
         with pytest.raises(PayloadConflict):
-            receive(pool,a,account,"telegram","event-queue",{"text":"changed"})
+            receive(pool,user,a,account,"telegram","event-queue",{"text":"changed"})
         second=uuid4()
         with tenant_transaction(pool,a) as conn:
             conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','second')",(a,second))
             before=conn.execute("SELECT (SELECT count(*) FROM message),(SELECT count(*) FROM outbox)").fetchone()
-        other,created=receive(pool,a,second,"telegram","event-queue",{"text":"different bot"})
+        other,created=receive(pool,user,a,second,"telegram","event-queue",{"text":"different bot"})
         assert created and other!=event
         with pytest.raises(ValueError,match="account mismatch"):
-            materialize(pool,a,event,second,chat,"hello")
+            materialize(pool,user,a,event,second,chat,"hello")
         def fail():
             raise RuntimeError("injected")
         with pytest.raises(RuntimeError,match="injected"):
-            materialize(pool,a,event,account,chat,"hello",fail)
+            materialize(pool,user,a,event,account,chat,"hello",fail)
         with tenant_transaction(pool,a) as conn:
             assert conn.execute("SELECT count(*) FROM message WHERE idempotency_key=%s",(str(event),)).fetchone()[0]==0
             assert conn.execute("SELECT (SELECT count(*) FROM message),(SELECT count(*) FROM outbox)").fetchone()==before
             assert conn.execute("SELECT status FROM inbox_event WHERE id=%s",(event,)).fetchone()[0]=="pending"
-        created_message=materialize(pool,a,event,account,chat,"hello")
+        created_message=materialize(pool,user,a,event,account,chat,"hello")
         assert created_message
         with tenant_transaction(pool,a) as conn:
             assert conn.execute("SELECT (SELECT count(*) FROM message),(SELECT count(*) FROM outbox)").fetchone()==tuple(n+1 for n in before)
             assert conn.execute("SELECT m.id FROM message m JOIN outbox o ON (m.tenant_id,m.id)=(o.tenant_id,o.message_id) WHERE m.id=%s",(created_message,)).fetchone()==(created_message,)
-        assert materialize(pool,a,event,account,chat,"hello") is None
+        assert materialize(pool,user,a,event,account,chat,"hello") is None
 
 def test_worker_claim_fencing_and_retry(db):
     from backend.queue import receive,materialize,claim,finish,work_once,MAX_ATTEMPTS
@@ -174,46 +190,47 @@ def test_worker_claim_fencing_and_retry(db):
         conn.execute("INSERT INTO tenant VALUES (%s,'worker')",(t,))
         conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','worker')",(t,account))
         conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'chat')",(t,account,chat))
+    user=service_identity(db,t)
     with ConnectionPool(db[1],min_size=2,max_size=4) as pool:
-        event,_=receive(pool,t,account,"telegram","worker",{})
-        message=materialize(pool,t,event,account,chat,"body")
+        event,_=receive(pool,user,t,account,"telegram","worker",{})
+        message=materialize(pool,user,t,event,account,chat,"body")
         barrier=Barrier(2)
         def run():
             barrier.wait(timeout=10)
-            return claim(pool,t)
+            return claim(pool,user,t)
         with ThreadPoolExecutor(max_workers=2) as ex:
             futures=[ex.submit(run) for _ in range(2)]
             jobs=[f.result(timeout=30) for f in futures]
         assert sum(j is not None for j in jobs)==1
         job=next(j for j in jobs if j)
-        assert finish(pool,t,job,"retry",10)
+        assert finish(pool,user,t,job,"retry",10)
         with tenant_transaction(pool,t) as conn:
             assert conn.execute("SELECT status,finished_at IS NOT NULL FROM delivery_attempt WHERE message_id=%s",(message,)).fetchone()==("retry",True)
-        assert not finish(pool,t,job,"accepted")
-        assert claim(pool,t) is None
+        assert not finish(pool,user,t,job,"accepted")
+        assert claim(pool,user,t) is None
         for i in range(2,MAX_ATTEMPTS+1):
             with tenant_transaction(pool,t) as conn:
                 conn.execute("UPDATE outbox SET next_attempt_at=now()")
-            job=claim(pool,t)
+            job=claim(pool,user,t)
             assert job[2]==i
-            assert finish(pool,t,job,"retry")
+            assert finish(pool,user,t,job,"retry")
         with tenant_transaction(pool,t) as conn:
             assert conn.execute("SELECT status FROM outbox").fetchone()[0]=="failed"
             assert conn.execute("SELECT attempt,status,finished_at IS NOT NULL FROM delivery_attempt WHERE message_id=%s ORDER BY attempt",(message,)).fetchall()==[(i,"retry" if i<MAX_ATTEMPTS else "failed",True) for i in range(1,MAX_ATTEMPTS+1)]
-        event,_=receive(pool,t,account,"telegram","expiry",{})
-        materialize(pool,t,event,account,chat,"body")
-        job=claim(pool,t)
+        event,_=receive(pool,user,t,account,"telegram","expiry",{})
+        materialize(pool,user,t,event,account,chat,"body")
+        job=claim(pool,user,t)
         with tenant_transaction(pool,t) as conn:
             conn.execute("UPDATE outbox SET lease_expires_at=now()-interval '1 second' WHERE status='processing'")
-        assert claim(pool,t) is None
-        assert not finish(pool,t,job,"accepted")
-        event,_=receive(pool,t,account,"telegram","timeout",{})
-        materialize(pool,t,event,account,chat,"body")
+        assert claim(pool,user,t) is None
+        assert not finish(pool,user,t,job,"accepted")
+        event,_=receive(pool,user,t,account,"telegram","timeout",{})
+        materialize(pool,user,t,event,account,chat,"body")
         def sender(message):
             with tenant_transaction(pool,t) as conn:
                 conn.execute("SELECT * FROM outbox WHERE message_id=%s FOR UPDATE NOWAIT",(message,))
             raise TimeoutError()
-        assert work_once(pool,t,sender)
+        assert work_once(pool,user,t,sender)
         with tenant_transaction(pool,t) as conn:
             assert conn.execute("SELECT count(*) FROM outbox WHERE status='uncertain'").fetchone()[0]==2
 
@@ -225,20 +242,21 @@ def test_worker_accepted(db):
         conn.execute("INSERT INTO tenant VALUES (%s,'accepted')",(t,))
         conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','accepted')",(t,account))
         conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'chat')",(t,account,chat))
+    user=service_identity(db,t)
     with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
-        event,_=receive(pool,t,account,"telegram","accepted",{})
-        message=materialize(pool,t,event,account,chat,"body")
+        event,_=receive(pool,user,t,account,"telegram","accepted",{})
+        message=materialize(pool,user,t,event,account,chat,"body")
         calls=[]
         def sender(mid):
             calls.append(mid)
             return "accepted",0
-        assert work_once(pool,t,sender)
+        assert work_once(pool,user,t,sender)
         assert calls==[message]
         with tenant_transaction(pool,t) as conn:
             assert conn.execute("SELECT status,attempts,lease_token,lease_expires_at FROM outbox").fetchone()==("accepted",1,None,None)
             assert conn.execute("SELECT attempt,status,finished_at IS NOT NULL FROM delivery_attempt").fetchall()==[(1,"accepted",True)]
-        assert claim(pool,t) is None
-        assert not work_once(pool,t,sender)
+        assert claim(pool,user,t) is None
+        assert not work_once(pool,user,t,sender)
         assert calls==[message]
 
 
@@ -262,21 +280,21 @@ def identities(db,seeded):
     ("service",{"queue.receive","queue.process"}),
 ])
 def test_authorization_matrix(db,seeded,identities,role,allowed):
-    from backend.auth import authorized_transaction,AccessDenied
+    from backend.auth import _authorized_transaction,AccessDenied
     a,b,*_=seeded
     actions={"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","queue.receive","queue.process","unknown"}
     with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
         for action in actions:
             if action in allowed:
-                with authorized_transaction(pool,identities[role],a,action) as conn:
+                with _authorized_transaction(pool,identities[role],a,action,seeded[2]) as conn:
                     assert conn.execute("SELECT current_setting('gateway.tenant_id')").fetchone()[0]==str(a)
                     assert conn.execute("SELECT id FROM tenant").fetchall()==[(a,)]
             else:
                 with pytest.raises(AccessDenied):
-                    with authorized_transaction(pool,identities[role],a,action):
+                    with _authorized_transaction(pool,identities[role],a,action):
                         pytest.fail("unexpected allow")
         with pytest.raises(AccessDenied):
-            with authorized_transaction(pool,identities[role],b,next(iter(allowed))):
+            with _authorized_transaction(pool,identities[role],b,next(iter(allowed))):
                 pytest.fail("cross tenant")
         with pool.connection() as conn:
             assert conn.execute("SELECT * FROM tenant").fetchall()==[]
@@ -285,18 +303,18 @@ def test_authorization_matrix(db,seeded,identities,role,allowed):
 
 @pytest.mark.parametrize("role",["disabled","nonmember","inactive"])
 def test_membership_denied(db,seeded,identities,role):
-    from backend.auth import authorized_transaction,AccessDenied
+    from backend.auth import _authorized_transaction,AccessDenied
     with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
         with pytest.raises(AccessDenied):
-            with authorized_transaction(pool,identities[role],seeded[0],"message.read"):
+            with _authorized_transaction(pool,identities[role],seeded[0],"message.read"):
                 pytest.fail("unexpected allow")
 
 def test_identity_rls_and_escalation(db,seeded,identities):
-    from backend.auth import authorized_transaction
+    from backend.auth import _authorized_transaction
     a,b,*_=seeded
     user=identities["operator"]
     with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
-        with authorized_transaction(pool,user,a,"message.read") as conn:
+        with _authorized_transaction(pool,user,a,"message.read",seeded[2]) as conn:
             assert conn.execute("SELECT id FROM app_user").fetchall()==[(user,)]
             assert conn.execute("SELECT tenant_id,user_id,role FROM membership").fetchall()==[(a,user,"operator")]
             for statement,args in [
@@ -309,3 +327,46 @@ def test_identity_rls_and_escalation(db,seeded,identities):
             ]:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                     conn.execute(statement,args)
+
+
+@pytest.mark.parametrize("role",["owner","admin","operator","auditor"])
+def test_public_queue_denied(db,seeded,identities,role):
+    from backend.auth import AccessDenied
+    from backend.queue import receive,materialize,claim,finish,work_once
+    a,b,account,chat,msg=seeded
+    user=identities[role]
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        for call in [
+            lambda:receive(pool,user,a,account,"telegram","denied",{}),
+            lambda:materialize(pool,user,a,uuid4(),account,chat,"denied"),
+            lambda:claim(pool,user,a),
+            lambda:finish(pool,user,a,(msg,uuid4(),1),"accepted"),
+            lambda:work_once(pool,user,a,lambda _:pytest.fail("sender called")),
+        ]:
+            with pytest.raises(AccessDenied):
+                call()
+        with pool.connection() as conn:
+            assert conn.execute("SELECT * FROM tenant").fetchall()==[]
+
+def test_public_account_scope(db,seeded,identities):
+    from backend.auth import AccessDenied,read_messages,send_message,create_account
+    a,b,account,chat,msg=seeded
+    other=uuid4()
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        create_account(pool,identities["admin"],a,other,"telegram","scope-other")
+        assert read_messages(pool,identities["operator"],a,account)
+        for role in ("operator","auditor","service"):
+            with pytest.raises(AccessDenied):
+                create_account(pool,identities[role],a,uuid4(),"telegram","denied")
+        with pytest.raises(AccessDenied):
+            read_messages(pool,identities["operator"],a,other)
+        with pytest.raises(AccessDenied):
+            send_message(pool,identities["operator"],a,other,chat,"denied","denied")
+        for role in ("auditor","service"):
+            with pytest.raises(AccessDenied):
+                send_message(pool,identities[role],a,account,chat,"denied","denied")
+        with pytest.raises(AccessDenied):
+            read_messages(pool,identities["service"],a,account)
+        assert send_message(pool,identities["operator"],a,account,chat,"allowed","scope-allowed")
+        with pool.connection() as conn:
+            assert conn.execute("SELECT * FROM membership_account").fetchall()==[]
