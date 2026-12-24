@@ -2027,3 +2027,69 @@ def test_receipt_retry_exhaustion(db,reply_case):
         assert conn.execute("UPDATE bitrix_receipt SET status='accepted' WHERE tenant_id=%s",(t,)).rowcount==0
         with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
             conn.execute("INSERT INTO bitrix_receipt(tenant_id,message_id) VALUES (%s,%s)",(t,uuid4()))
+
+
+def test_terminal_installation_api(db,reply_case):
+    from urllib.parse import urlencode
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.connectors.bitrix_lifecycle import authorized_disable
+    from backend.connectors.bitrix import refresh_if_needed,BitrixError
+    from backend.connectors.bitrix_lines import bind_line,set_binding_enabled,configure_line
+    from backend.connectors.bitrix_replies import subscribe
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    assert authorized_disable(pool,owner,t,i)
+    import httpx
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200,json={"result":{"CODE":client.client_id}})
+    client=make(handler)
+    app=create_app(bitrix_config=(pool,owner,t,ring,client))
+    data={"event":"ONAPPINSTALL",**{"auth["+k+"]":v for k,v in auth.items()}}
+    with TestClient(app) as tc:
+        assert tc.post("/bitrix/install",content=urlencode(data),headers={"content-type":"application/x-www-form-urlencoded"}).status_code==403
+    for operation in (
+        lambda:refresh_if_needed(pool,service,t,i,ring,client),
+        lambda:bind_line(pool,owner,t,i,12,account),
+        lambda:set_binding_enabled(pool,owner,t,binding,True),
+        lambda:configure_line(pool,owner,service,t,binding,ring,client,"https://gateway.example/placement",{}),
+        lambda:subscribe(pool,owner,service,t,i,ring,client,url)):
+        with pytest.raises(BitrixError):operation()
+    assert len(calls)==1
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM bitrix_installation").fetchone()==("uninstalled",)
+        assert conn.execute("SELECT active,enabled,provisioning_reservation FROM bitrix_line").fetchone()==(False,False,None)
+        assert conn.execute("SELECT active,reservation FROM bitrix_subscription").fetchone()==(False,None)
+
+def test_lifecycle_upgrade_011_to_013(tmp_path):
+    import shutil
+    name="gateway_upgrade_"+uuid4().hex
+    with psycopg.connect(DSN,autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            dsn=make_conninfo(DSN,dbname=name)
+            paths=sorted(Path("migrations").glob("[0-9]*.sql"))
+            for p in paths[:11]:shutil.copyfile(p,tmp_path/p.name)
+            assert migrate(dsn,tmp_path)==11
+            t,i,a,c,m=[uuid4() for _ in range(5)]
+            with psycopg.connect(dsn) as conn:
+                conn.execute("INSERT INTO tenant VALUES (%s,'upgrade')",(t,))
+                conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','upgrade')",(t,a))
+                conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'123')",(t,a,c))
+                conn.execute("INSERT INTO bitrix_installation(tenant_id,id,domain,member_id,status,client_id,expires_at,key_version,nonce,ciphertext) VALUES (%s,%s,'upgrade.bitrix24.ru','upgrade','active','app',now(),1,%s,%s)",(t,i,b"0"*12,b"0"*16))
+                conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound','upgrade','preserve')",(t,a,c,m))
+                conn.execute("INSERT INTO outbox(tenant_id,message_id,status,provider_message_id) VALUES (%s,%s,'accepted','42')",(t,m))
+                conn.execute("INSERT INTO bitrix_reply VALUES (%s,%s,1,2,%s,%s)",(t,i,"a"*64,m))
+            for p in paths[11:]:shutil.copyfile(p,tmp_path/p.name)
+            assert migrate(dsn,tmp_path)==2
+            assert migrate(dsn,tmp_path)==0
+            with psycopg.connect(dsn) as conn:
+                assert conn.execute("SELECT status,uninstalled_at FROM bitrix_installation").fetchone()==("active",None)
+                assert conn.execute("SELECT body FROM message").fetchone()==("preserve",)
+                assert conn.execute("SELECT status,provider_message_id,accepted_at FROM outbox").fetchone()==("accepted","42",None)
+                assert conn.execute("SELECT message_id,binding_id FROM bitrix_reply").fetchone()==(m,None)
+                assert conn.execute("SELECT count(*) FROM bitrix_receipt").fetchone()[0]==0
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
