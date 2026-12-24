@@ -8,3 +8,9 @@ Use platform-api2.max.ru, verified TLS including required trusted CA, Authorizat
 - Provider-specific claim and mock worker: 82158b8; legacy test adjustment 02f2d31 reported targeted PASS by owner.
 - PG roundtrip matrix: 92f54b05de572fe00c7fd745c18b8f5f51c6b1e6. Eight outcomes, concurrent duplicate, conflict, revoke, no external transport. Execution pending.
 - OPEN: atomic provisioning, cross-tenant/rollback evidence, rate limits, concurrent claim/finalization, final regression. 429 remains uncertain absent confirmed rejection. No live/sandbox/WhatsApp/merge authorization.
+
+
+## Migration 022 checkpoint
+- Exact SHA 4704e5e4ac3401b27d2a22bf7afc2696361906d6: owner-reported PostgreSQL 16 355/355 PASS; independently verified push CI 51681421833 and PR CI 51681426920 success.
+- Concurrent claim/finalization test added at 53f9f73af36bf782092e57a0e11b60fb6c359e30; execution pending.
+- Rate reservations limit claims, not actual HTTP start times; account-wide saturation and timing evidence remain OPEN. Final regression twice and review HOLD. Live/sandbox/WA/production/merge HOLD.
