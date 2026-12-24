@@ -42,7 +42,7 @@ CREATE TABLE outbox (
  FOREIGN KEY (tenant_id,message_id) REFERENCES message(tenant_id,id)
 );
 CREATE INDEX outbox_pending_idx ON outbox(available_at) WHERE status='pending';
-DO $
+DO $$
 BEGIN
  PERFORM pg_advisory_xact_lock(718202602);
  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='gateway_runtime') THEN
@@ -52,7 +52,7 @@ BEGIN
   (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)) THEN
   RAISE EXCEPTION 'Unsafe gateway_runtime role';
  END IF;
-END $;
+END $$;
 GRANT USAGE ON SCHEMA public TO gateway_runtime;
 ALTER TABLE tenant ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenant FORCE ROW LEVEL SECURITY;
