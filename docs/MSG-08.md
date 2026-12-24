@@ -41,3 +41,7 @@ Owner reports PG16 371/371 at 2211132 after ai_policy UPDATE grant for FOR SHARE
 
 ## Immutable review checkpoint
 f569fbc411438ed4c517dbcdcf3bc9309173e8d8 adds immutable human edits and latest-version fence; f24f08f425255299190b2612b63805210d9adc1e extends PG test for stale versions, opt-out/handoff and post-review edit denial. Execution pending. Approval currently inserts message/outbox directly in same transaction; refactor to shared reactive reply primitive remains OPEN. Browser/API, stale conversation context, revoke/concurrency, audit, timeout/provider failure and full regression remain OPEN. Last owner evidence 371/371 at 2211132. No live/merge.
+
+
+## Review API checkpoint
+35126c0 and 0670a4b share the transactional reactive reply primitive. e8209efb6995f941c683415c2adf9cb9e90b3942 adds authenticated account-scoped draft list and approve/reject/edit/handoff/opt-out JSON endpoints using existing session/Origin/CSRF checks. HTML review screen and endpoint regression remain OPEN. Draft UUID is the reply idempotency key; approval request key remains in review ledger. Last independently checked CI 51685732113 success at 540c6db; owner PG evidence 371/371 at 2211132. Two local PG runs on new HEAD pending. No merge/live/network provider.
