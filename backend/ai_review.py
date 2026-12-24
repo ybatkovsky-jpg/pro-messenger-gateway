@@ -54,7 +54,7 @@ def set_control(pool,user,tenant,account,conversation,*,opt_out=None,handoff=Non
 
 
 def edit_draft(pool,user,tenant,account,draft,body):
-    if type(body) is not str or not body.strip() or len(body)>4096 or "\\x00" in body:raise AgentDenied("invalid draft")
+    if type(body) is not str or not body.strip() or len(body)>4096 or "\x00" in body:raise AgentDenied("invalid draft")
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
         row=conn.execute("""SELECT d.run_id,d.version,r.conversation_id FROM ai_draft d JOIN ai_run r ON r.tenant_id=d.tenant_id AND r.id=d.run_id
             JOIN channel_account a ON a.tenant_id=r.tenant_id AND a.id=r.account_id
