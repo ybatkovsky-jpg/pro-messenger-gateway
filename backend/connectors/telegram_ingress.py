@@ -86,18 +86,31 @@ def materialize_telegram(pool,user,tenant,event):
             AND provider='telegram' AND telegram_webhook AND status='pending' FOR UPDATE""",(tenant,event)).fetchone()
         if not row:
             return None
-        account,payload=row
-        normalized=_normalize(payload)
-        if normalized is None:
-            raise ValueError("invalid stored update")
-        _,provider_mid,sender,chat,sent,body=normalized
-        conv=conn.execute("""INSERT INTO conversation(tenant_id,account_id,id,external_chat_id)
-            VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,external_chat_id) DO NOTHING RETURNING id""",(tenant,account,uuid4(),chat)).fetchone()
-        if not conv:
-            conv=conn.execute("SELECT id FROM conversation WHERE tenant_id=%s AND account_id=%s AND external_chat_id=%s",(tenant,account,chat)).fetchone()
-        mid=uuid4()
-        conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
-            VALUES (%s,%s,%s,%s,'inbound',%s,%s,%s,%s,%s)""",(tenant,account,conv[0],mid,str(event),body,provider_mid,sender,sent))
-        conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
-        _append(conn,user,tenant,"queue.process",mid)
-        return mid
+        return _materialize_locked(conn,user,tenant,event,row)
+
+def process_pending_telegram(pool,user,tenant):
+    """Process one pending webhook atomically; None means no available work."""
+    with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
+        row=conn.execute("""SELECT id,account_id,payload FROM inbox_event WHERE tenant_id=%s
+            AND provider='telegram' AND telegram_webhook AND status='pending'
+            ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,)).fetchone()
+        if not row:
+            return None
+        return _materialize_locked(conn,user,tenant,row[0],row[1:])
+
+def _materialize_locked(conn,user,tenant,event,row):
+    account,payload=row
+    normalized=_normalize(payload)
+    if normalized is None:
+        raise ValueError("invalid stored update")
+    _,provider_mid,sender,chat,sent,body=normalized
+    conv=conn.execute("""INSERT INTO conversation(tenant_id,account_id,id,external_chat_id)
+        VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,external_chat_id) DO NOTHING RETURNING id""",(tenant,account,uuid4(),chat)).fetchone()
+    if not conv:
+        conv=conn.execute("SELECT id FROM conversation WHERE tenant_id=%s AND account_id=%s AND external_chat_id=%s",(tenant,account,chat)).fetchone()
+    mid=uuid4()
+    conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
+        VALUES (%s,%s,%s,%s,'inbound',%s,%s,%s,%s,%s)""",(tenant,account,conv[0],mid,str(event),body,provider_mid,sender,sent))
+    conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
+    _append(conn,user,tenant,"queue.process",mid)
+    return mid
