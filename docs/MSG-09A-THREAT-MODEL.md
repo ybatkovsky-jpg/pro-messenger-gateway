@@ -24,3 +24,6 @@ Reviewed backend/main.py, ai_agent.py, ai_boundary.py, ai_review.py on baseline.
 
 ## Unverified threat hypotheses
 Critical candidates: cross-tenant access, credential disclosure, unauthorized send. High candidates: forged webhook, session takeover, stale membership, duplicate delivery, proxy bypass, queue starvation, backup/key loss. Inspect migrations, connector code, auth/session and tests before assigning final severity. No closure inferred from previous green CI. Carryover 09B–09I remains mandatory. No live/prod/LLM/WA or merge.
+
+## Evidence checkpoint
+HEAD 10d9e04c986da1d260de44873262d904ccbc239c: owner local full PG16 372/372; independently verified push CI 51688762955 success. Draft PR #22. SEC-09-01 e84f3b4, SEC-09-02 588432e, SEC-09-05 eb78909, SEC-09-04 migration025 fb40eaa and call-site updates implemented, targeted negatives pending. SEC-09-03 implementation pending. No finding CLOSED solely from full regression. Merge HOLD.
