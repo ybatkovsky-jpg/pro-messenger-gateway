@@ -2643,3 +2643,27 @@ def test_local_account_revoke(db,delivery_case):
     assert not revoke_account(pool,owner,t,account,uuid4())
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT active,generation FROM channel_account WHERE tenant_id=%s AND id=%s",(t,account)).fetchone()==(False,2)
+
+
+def test_reactive_reply_idempotency(db,delivery_case):
+    from backend.auth import reactive_reply,ReplyConflict,AccessDenied
+    from backend.account_lifecycle import revoke_account
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conversation=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+    key=uuid4()
+    reply,created=reactive_reply(pool,owner,t,account,conversation,"reply",key)
+    assert created
+    assert reactive_reply(pool,owner,t,account,conversation,"reply",key)==(reply,False)
+    with pytest.raises(ReplyConflict):
+        reactive_reply(pool,owner,t,account,conversation,"different",key)
+    with pytest.raises(AccessDenied):
+        reactive_reply(pool,service,t,account,conversation,"reply",uuid4())
+    with pytest.raises(AccessDenied):
+        reactive_reply(pool,owner,t,account,uuid4(),"reply",uuid4())
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()[0]==1
+    revoke_account(pool,owner,t,account,uuid4())
+    with pytest.raises(AccessDenied):
+        reactive_reply(pool,owner,t,account,conversation,"reply",uuid4())
