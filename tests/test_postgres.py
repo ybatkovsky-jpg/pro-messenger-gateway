@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 7]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 8]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 7
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 8
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"008_failure.sql"
+    p=tmp_path/"009_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='008_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='009_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -881,3 +881,191 @@ def test_webhook_tenant_spoof_and_secret_redaction(db,webhook_case,caplog):
     assert materialize_telegram(pool,foreign_user,foreign,event) is None
     assert process_pending_telegram(pool,foreign_user,foreign) is None
     assert process_pending_telegram(pool,user,t)
+
+
+def test_bitrix_install_refresh(db,caplog):
+    import httpx,json,logging
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.connectors.bitrix import BitrixClient,refresh_if_needed,BitrixError
+    from backend.credentials import Keyring
+    t,foreign,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'bitrix'),(%s,'foreign')",(t,foreign))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    outsider=service_identity(db,foreign)
+    domain="example.bitrix24.ru"
+    access,refresh,application,new_access,new_refresh=[secrets.token_urlsafe(32) for _ in range(5)]
+    calls=[]
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("app.info"):
+            if access.encode() not in request.content:
+                return httpx.Response(200,json={"error":"invalid_token"})
+            return httpx.Response(200,json={"result":{"CODE":"app.test"}})
+        return httpx.Response(200,json={"access_token":new_access,"refresh_token":new_refresh,"expires_in":3600,"member_id":"member-test","client_endpoint":"https://"+domain+"/rest/"})
+    client=BitrixClient(domain,"app.test",secrets.token_urlsafe(32),httpx.MockTransport(handler),member_id="member-test")
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    auth={"domain":domain,"client_endpoint":"https://"+domain+"/rest/","server_endpoint":"https://oauth.bitrix.info/rest/","member_id":"member-test","access_token":access,"refresh_token":refresh,"application_token":application,"expires_in":"3600"}
+    fields={"event":"ONAPPINSTALL","tenant_id":str(foreign),**{"auth["+k+"]":v for k,v in auth.items()}}
+    with ConnectionPool(db[1],min_size=1,max_size=4) as pool,TestClient(create_app(bitrix_config=(pool,owner,t,ring,client))) as web,caplog.at_level(logging.DEBUG):
+        assert web.post("/bitrix/install",data=fields).status_code==200
+        assert web.post("/bitrix/install",data=fields).status_code==200
+        assert web.post("/bitrix/install",data=dict(fields,**{"auth[access_token]":"invalid"})).status_code==403
+        with psycopg.connect(db[0]) as conn:
+            rows=conn.execute("SELECT id,tenant_id,key_version,nonce,ciphertext FROM bitrix_installation WHERE domain=%s",(domain,)).fetchall()
+            assert len(rows)==1 and rows[0][1]==t
+            i=rows[0][0]
+            assert access.encode() not in rows[0][4] and refresh.encode() not in rows[0][4]
+        assert not refresh_if_needed(pool,service,t,i,ring,client)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+        assert refresh_if_needed(pool,service,t,i,ring,client)
+        assert not refresh_if_needed(pool,service,t,i,ring,client)
+        assert calls.count("/oauth/token/")==1
+        with pytest.raises(BitrixError):
+            refresh_if_needed(pool,outsider,foreign,i,ring,client)
+        with tenant_transaction(pool,foreign) as conn:
+            assert conn.execute("SELECT * FROM bitrix_installation").fetchall()==[]
+        with psycopg.connect(db[0]) as conn:
+            row=conn.execute("SELECT key_version,nonce,ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s",(t,i)).fetchone()
+            assert json.loads(ring.decrypt(t,i,"bitrix24",*row))=={"access_token":new_access,"refresh_token":new_refresh,"application_token":application}
+    for secret in (access,refresh,application,new_access,new_refresh):
+        assert secret not in caplog.text and secret not in repr(client)
+
+
+@pytest.fixture
+def bitrix_case(db):
+    import httpx
+    from backend.connectors.bitrix import BitrixClient,install
+    from backend.credentials import Keyring
+    t,foreign,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'bitrix edge'),(%s,'foreign edge')",(t,foreign))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    suffix=uuid4().hex
+    domain=f"edge-{suffix}.bitrix24.ru"
+    member=f"edge-{suffix}"
+    code=f"app.edge.{suffix}"
+    auth={"domain":domain,"client_endpoint":"https://"+domain+"/rest/","server_endpoint":"https://oauth.bitrix.info/rest/","member_id":member,"access_token":secrets.token_urlsafe(32),"refresh_token":secrets.token_urlsafe(32),"application_token":secrets.token_urlsafe(32),"expires_in":"3600"}
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    def make(handler):
+        return BitrixClient(domain,code,secrets.token_urlsafe(32),httpx.MockTransport(handler),member_id=member)
+    def verify(request):
+        return httpx.Response(200,json={"result":{"CODE":code}})
+    with ConnectionPool(db[1],min_size=1,max_size=4) as pool:
+        yield pool,t,foreign,owner,service,ring,auth,make,verify
+
+def test_bitrix_callback_validation(db,bitrix_case):
+    import httpx
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    fields={"event":"ONAPPINSTALL",**{"auth["+k+"]":v for k,v in auth.items()}}
+    with TestClient(create_app(bitrix_config=(pool,owner,t,ring,make(verify)))) as web:
+        for key,value in (("domain","wrong.bitrix24.ru"),("client_endpoint","https://wrong.invalid/rest/"),("server_endpoint","https://wrong.invalid/"),("member_id","foreign-member"),("extra","unexpected")):
+            assert web.post("/bitrix/install",data=dict(fields,**{"auth["+key+"]":value})).status_code==403
+        missing=dict(fields)
+        del missing["auth[refresh_token]"]
+        assert web.post("/bitrix/install",data=missing).status_code==403
+        assert web.post("/bitrix/install",data=dict(fields,event="OTHER")).status_code==403
+        assert web.post("/bitrix/install",content="event=ONAPPINSTALL&event=ONAPPINSTALL",headers={"content-type":"application/x-www-form-urlencoded"}).status_code==403
+        assert web.post("/bitrix/install",json=fields).status_code==400
+        assert web.post("/bitrix/install",content=b"x"*65537,headers={"content-type":"application/x-www-form-urlencoded"}).status_code==413
+    wrong=make(lambda request:httpx.Response(200,json={"result":{"CODE":"wrong"}}))
+    with TestClient(create_app(bitrix_config=(pool,owner,t,ring,wrong))) as web:
+        assert web.post("/bitrix/install",data=fields).status_code==403
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM bitrix_installation WHERE tenant_id=%s",(t,)).fetchone()[0]==0
+
+def test_bitrix_refresh_fencing(db,bitrix_case):
+    import httpx
+    from threading import Event
+    from backend.connectors.bitrix import install,refresh_if_needed
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    i=install(pool,owner,t,ring,make(verify),auth)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+    entered,release=Event(),Event()
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        entered.set()
+        assert release.wait(10)
+        return httpx.Response(200,json=dict(auth,access_token="new-access",refresh_token="new-refresh"))
+    client=make(handler)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(refresh_if_needed,pool,service,t,i,ring,client)
+        try:
+            assert entered.wait(10)
+            second=executor.submit(refresh_if_needed,pool,service,t,i,ring,client)
+            assert second.result(timeout=5) is False
+            # Reinstall commits while HTTP is blocked, invalidating the old reservation.
+            fresh=dict(auth,access_token="reinstalled-access",refresh_token="reinstalled-refresh")
+            assert install(pool,owner,t,ring,make(verify),fresh)==i
+        finally:
+            release.set()
+        assert first.result(timeout=10) is False
+    assert len(calls)==1
+    with psycopg.connect(db[0]) as conn:
+        row=conn.execute("SELECT status,refresh_reservation,key_version,nonce,ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s",(t,i)).fetchone()
+        assert row[:2]==("active",None)
+        assert b"reinstalled-refresh" in ring.decrypt(t,i,"bitrix24",*row[2:])
+
+@pytest.mark.parametrize("error",["invalid_grant","timeout"])
+def test_bitrix_refresh_failure(db,bitrix_case,error):
+    import httpx
+    from backend.connectors.bitrix import install,refresh_if_needed,BitrixError
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    i=install(pool,owner,t,ring,make(verify),auth)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+        before=conn.execute("SELECT ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s",(t,i)).fetchone()
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        if error=="timeout":
+            raise httpx.ReadTimeout("fake")
+        return httpx.Response(400,json={"error":"invalid_grant"})
+    client=make(handler)
+    with pytest.raises(BitrixError):
+        refresh_if_needed(pool,service,t,i,ring,client)
+    with pytest.raises(BitrixError):
+        refresh_if_needed(pool,service,t,i,ring,client)
+    assert len(calls)==1
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,refresh_reservation,ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s",(t,i)).fetchone()==("reauthorize",None,before[0])
+
+def test_bitrix_rls_write(db,bitrix_case):
+    from backend.connectors.bitrix import install
+    pool,t,foreign,owner,service,ring,auth,make,verify=bitrix_case
+    i=install(pool,owner,t,ring,make(verify),auth)
+    with pool.connection() as conn:
+        assert conn.execute("SELECT * FROM bitrix_installation").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_installation SET status='reauthorize'").rowcount==0
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("UPDATE bitrix_installation SET status='reauthorize' WHERE tenant_id=%s",(t,)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_installation(tenant_id,id,domain,member_id,status,client_id,expires_at,key_version,nonce,ciphertext) VALUES (%s,%s,'other','other','active','app',now(),1,%s,%s)",(t,uuid4(),bytes(12),bytes(16)))
+    with tenant_transaction(pool,t) as conn:
+        for sql in ("DELETE FROM bitrix_installation","TRUNCATE bitrix_installation"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute(sql)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("UPDATE bitrix_installation SET tenant_id=%s WHERE id=%s",(foreign,i))
+
+def test_bitrix_exchange_mock():
+    import httpx
+    from urllib.parse import parse_qs
+    from backend.connectors.bitrix import BitrixClient
+    def handler(request):
+        assert request.url.host=="oauth.bitrix.info"
+        assert parse_qs(request.content.decode())["grant_type"]==["authorization_code"]
+        assert parse_qs(request.content.decode())["code"]==["fake-code"]
+        return httpx.Response(200,json={"access_token":"fake-access"})
+    client=BitrixClient("edge.bitrix24.ru","app.edge","fake-secret",httpx.MockTransport(handler),member_id="edge-member")
+    assert client.exchange("fake-code")=={"access_token":"fake-access"}
