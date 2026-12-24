@@ -14,5 +14,13 @@ Delivery direction correction: only Bitrix manager reply delivered to external T
 04E.3: pin original reply binding/line/connector, derive receipt only from accepted Telegram outbox with provider_message_id and confirmed timestamp; unique receipt per reply, lease/fencing, bounded retry 429/5xx, permanent 4xx failed, timeout uncertain. No receipt for failed/uncertain Telegram sends. Historical route reconstruction must not guess. Mock + PG + TestClient, RLS/grants, redaction, audit rollback, uninstall races and regression.
 Baseline 156 tests accepted by owner on 10e5470; CI 51585649456 and 51585657086 verified success. Plan only; no runtime changes or new tests. CRM, live, production excluded; merge HOLD.
 
-## WIP evidence
-Runtime through c42a0ba415f54e5f47a47acc7fb7699b3baad5e3; tests de76b58 and be583e4. Expected 170 collected (156 baseline +14). Actual CI and PostgreSQL results pending. Migration fixture expects 13; historical upgrade fixture copies only 001–009. Tests cover callback replay/rejection/rollback, stale finish, cleanup outcomes, receipt outcomes and partial RLS. Remaining gates: concurrent cleanup, actual in-flight HTTP uninstall, stale reinstall API, upgrade 011→013, full receipt RLS with populated rows, bounded retry exhaustion, official cleanup response contract and uninstall subscription registration. No live or CRM. Merge HOLD.
+## Regression evidence (2026-12-24)
+Owner-reported PostgreSQL 16 and CI:
+- 3d686ceec35b3a491feb494c75c6744dd95a534e: 170/170; push 51587477952, PR 51587485475 success.
+- 7fadca334e1ac4efa600d88839426965d2168e00: 173/173; push 51587920716, PR 51587928551 success.
+- be538d4d6f6b88822bb146f244a2c36cfd2a830b: 175/175; push 51588570067, PR 51588577855 success. Terminal API and 011→013 upgrade accepted by owner.
+- 97895fb3b21bd5a48bd22cc39df073347c7d22d7: expected 177 tests; actual CI and two sequential PG16 runs pending.
+
+Official contract reviewed 2026-12-24: https://apidocs.bitrix24.ru/api-reference/events/event-unbind.html (result.count integer; zero is not positive deletion confirmation), https://apidocs.bitrix24.ru/api-reference/imopenlines/imconnector/ (activate boolean, unregister nested result boolean), https://apidocs.bitrix24.ru/settings/app-uninstallation.html (pre-register ONAPPUNINSTALL; REST access lost after removal), https://apidocs.bitrix24.ru/api-reference/common/events/on-app-uninstall.html . Cleanup unavailable is not success. No blind destructive retries.
+
+subscribe_uninstall is an explicit authorized operation after reply subscription exists; no automatic installation hook. Stores exact handler, uses event.get/bind and nonce/reservation fence. Cleanup unbinds both event identities. Mock test and populated receipt RLS test added. Migration 013 amended within unmerged PR; use fresh disposable DB for final runs, not previously migrated DB (checksum changes). No live calls. Merge HOLD, CRM HOLD. Final acceptance pending actual evidence.
