@@ -5,7 +5,9 @@ from backend.connectors.bitrix import router as bitrix_router
 
 from backend.connectors.bitrix_replies import router as reply_router
 
-def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None):
+from backend.connectors.bitrix_lifecycle import router as lifecycle_router
+
+def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None,bitrix_uninstall_config=None):
     app=FastAPI(title="PRO Messenger Gateway",version="0.1.0")
     app.state.webhook_pool=webhook_pool
     app.include_router(router)
@@ -13,6 +15,8 @@ def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None):
     app.include_router(bitrix_router)
     app.state.bitrix_reply_config=bitrix_reply_config
     app.include_router(reply_router)
+    app.state.bitrix_uninstall_config=bitrix_uninstall_config
+    app.include_router(lifecycle_router)
     @app.get("/health")
     def health() -> dict[str,str]:
         return {"status":"ok"}

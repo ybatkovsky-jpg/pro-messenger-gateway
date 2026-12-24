@@ -134,8 +134,8 @@ def install(pool,user,tenant,ring,client,auth):
     client.verify(access)
     with _authorized_transaction(pool,user,tenant,"credential.manage") as conn:
         # Bind only to trusted configured tenant; global uniqueness rejects foreign portal reuse.
-        row=conn.execute("SELECT id,member_id,client_id FROM bitrix_installation WHERE tenant_id=%s AND domain=%s FOR UPDATE",(tenant,client.domain)).fetchone()
-        if row and (row[1]!=member or row[2]!=client.client_id):
+        row=conn.execute("SELECT id,member_id,client_id,status FROM bitrix_installation WHERE tenant_id=%s AND domain=%s FOR UPDATE",(tenant,client.domain)).fetchone()
+        if row and (row[1]!=member or row[2]!=client.client_id or row[3]=="uninstalled"):
             raise BitrixError("installation identity mismatch")
         i=row[0] if row else uuid4()
         v,n,c=_encrypt(ring,tenant,i,access,refresh,application)

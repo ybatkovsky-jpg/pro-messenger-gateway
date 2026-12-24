@@ -20,7 +20,7 @@ def subscribe(pool,user,service,tenant,installation,ring,client,handler):
         raise BitrixError("invalid handler configuration")
     reservation=uuid4()
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
-        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active'",(tenant,installation)).fetchone():
+        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' FOR SHARE",(tenant,installation)).fetchone():
             raise BitrixError("installation unavailable")
         row=conn.execute("""INSERT INTO bitrix_subscription(tenant_id,installation_id,handler_url,reservation)
             VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,installation_id) DO UPDATE SET active=false,reservation=EXCLUDED.reservation
@@ -111,7 +111,7 @@ def receive_replies(pool,service,tenant,installation,ring,client,handler,parsed)
         secret=json.loads(ring.decrypt(tenant,installation,"bitrix24",*row[3:]))["application_token"]
         if auth.get("domain")!=row[0] or auth.get("member_id")!=row[1] or auth.get("client_endpoint")!="https://"+row[0]+"/rest/" or auth.get("server_endpoint") not in {"https://oauth.bitrix.info/rest/","https://oauth.bitrix24.tech/rest/"} or not hmac.compare_digest(secret.encode(),auth.get("application_token","").encode()):
             raise BitrixError("event rejected")
-        route=conn.execute("""SELECT account_id FROM bitrix_line WHERE tenant_id=%s AND installation_id=%s AND line_id=%s AND connector_id=%s
+        route=conn.execute("""SELECT account_id,id FROM bitrix_line WHERE tenant_id=%s AND installation_id=%s AND line_id=%s AND connector_id=%s
             AND provider='telegram' AND enabled AND active FOR SHARE""",(tenant,installation,line,connector)).fetchone()
         if not route:
             raise BitrixError("event rejected")
@@ -122,8 +122,8 @@ def receive_replies(pool,service,tenant,installation,ring,client,handler,parsed)
                 raise BitrixError("event rejected")
             digest=hashlib.sha256(json.dumps([connector,line,author,chat,body],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
             mid=uuid4()
-            inserted=conn.execute("""INSERT INTO bitrix_reply(tenant_id,installation_id,im_chat_id,im_message_id,payload_hash,message_id)
-                VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING message_id""",(tenant,installation,im_chat,im_message,digest,mid)).fetchone()
+            inserted=conn.execute("""INSERT INTO bitrix_reply(tenant_id,installation_id,im_chat_id,im_message_id,payload_hash,message_id,binding_id,line_id,connector_id,external_chat_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING message_id""",(tenant,installation,im_chat,im_message,digest,mid,route[1],line,connector,chat)).fetchone()
             if not inserted:
                 old=conn.execute("SELECT payload_hash FROM bitrix_reply WHERE tenant_id=%s AND installation_id=%s AND im_chat_id=%s AND im_message_id=%s",(tenant,installation,im_chat,im_message)).fetchone()
                 if not old or old[0]!=digest:

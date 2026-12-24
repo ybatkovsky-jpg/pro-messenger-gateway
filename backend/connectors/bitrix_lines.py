@@ -10,7 +10,7 @@ def bind_line(pool,user,tenant,installation,line,account):
     if type(line)!=int or not 0<line<2**63:
         raise BitrixError("invalid line")
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
-        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active'",(tenant,installation)).fetchone():
+        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' FOR SHARE",(tenant,installation)).fetchone():
             raise BitrixError("installation unavailable")
         if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND provider='telegram'",(tenant,account)).fetchone():
             raise BitrixError("account unavailable")
@@ -61,6 +61,8 @@ def set_binding_enabled(pool,user,tenant,binding,enabled):
     if type(enabled)!=bool:
         raise BitrixError("invalid enabled flag")
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
+        if not conn.execute("SELECT 1 FROM bitrix_installation i JOIN bitrix_line b ON b.tenant_id=i.tenant_id AND b.installation_id=i.id WHERE b.tenant_id=%s AND b.id=%s AND i.status='active' FOR SHARE OF i",(tenant,binding)).fetchone():
+            raise BitrixError("installation unavailable")
         changed=conn.execute("UPDATE bitrix_line SET enabled=%s,active=false,provisioning_reservation=NULL WHERE tenant_id=%s AND id=%s RETURNING id",(enabled,tenant,binding)).fetchone()
         if not changed:
             raise BitrixError("binding unavailable")

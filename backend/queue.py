@@ -81,14 +81,16 @@ def finish(pool,user,tenant,job,outcome,retry_after=0,*,provider_message_id=None
         delay=max(retry_after,min(300,2**attempt+random.random()))
     with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
         row=conn.execute("""UPDATE outbox SET status=%s,lease_token=NULL,lease_expires_at=NULL,
-          next_attempt_at=clock_timestamp()+%s*interval '1 second',last_error=%s,provider_message_id=%s
+          next_attempt_at=clock_timestamp()+%s*interval '1 second',last_error=%s,provider_message_id=%s,accepted_at=CASE WHEN %s='accepted' THEN clock_timestamp() ELSE NULL END
           WHERE tenant_id=%s AND message_id=%s AND lease_token=%s AND status='processing'
           AND lease_expires_at>clock_timestamp() RETURNING message_id""",
-          (status,delay,None if outcome=="accepted" else outcome,provider_message_id,tenant,message,token)).fetchone()
+          (status,delay,None if outcome=="accepted" else outcome,provider_message_id,status,tenant,message,token)).fetchone()
         if not row:
             return False
         conn.execute("UPDATE delivery_attempt SET status=%s,finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",
           ("failed" if status=="failed" else outcome,tenant,message,token))
+        if status=="accepted" and provider_message_id:
+            conn.execute("""INSERT INTO bitrix_receipt(tenant_id,message_id) SELECT tenant_id,message_id FROM bitrix_reply WHERE tenant_id=%s AND message_id=%s AND binding_id IS NOT NULL ON CONFLICT DO NOTHING""",(tenant,message))
         _append(conn,user,tenant,"queue.process",message)
         return True
 
