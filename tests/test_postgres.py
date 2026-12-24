@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 19]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 20]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 19
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 20
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"020_failure.sql"
+    p=tmp_path/"021_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='020_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='021_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2633,3 +2633,13 @@ def test_telegram_setup_denied_and_rollback(db,delivery_case,monkeypatch):
     with psycopg.connect(db[0]) as conn:
         assert not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND external_id='987654322'",(t,)).fetchone()
         assert not conn.execute("SELECT 1 FROM telegram_setup_request WHERE tenant_id=%s AND request_key=%s",(t,key)).fetchone()
+
+
+def test_local_account_revoke(db,delivery_case):
+    from backend.account_lifecycle import revoke_account
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    assert revoke_account(pool,owner,t,account,uuid4())
+    assert not revoke_account(pool,owner,t,account,uuid4())
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT active,generation FROM channel_account WHERE tenant_id=%s AND id=%s",(t,account)).fetchone()==(False,2)
