@@ -2989,3 +2989,17 @@ def test_ai_budget_draft_only(db):
         with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,approval,"rejected")
         with tenant_transaction(pool,t) as conn:
             assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+
+        from backend.ai_review import edit_draft,set_control
+        with tenant_transaction(pool,t) as conn:
+            draft,digest=conn.execute("""SELECT d.id,d.body_hash FROM ai_draft d LEFT JOIN ai_review v ON v.tenant_id=d.tenant_id AND v.draft_id=d.id WHERE d.tenant_id=%s AND v.draft_id IS NULL LIMIT 1""",(t,)).fetchone()
+        new,new_digest=edit_draft(pool,owner,t,account,draft,"Edited human reply")
+        with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+        for flag in ("opt_out","handoff"):
+            set_control(pool,owner,t,account,chat,**{flag:True})
+            with pytest.raises(AgentDenied):review(pool,owner,t,account,new,new_digest,uuid4(),"approved")
+            set_control(pool,owner,t,account,chat,**{flag:False})
+        assert review(pool,owner,t,account,new,new_digest,uuid4(),"approved")[1]
+        with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,new,"Another edit")
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(2,)
