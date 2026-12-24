@@ -37,3 +37,7 @@ Owner approved mock-only implementation and proposed limits. Migration 023 at d4
 
 ## 08B checkpoint
 Owner reports PG16 371/371 at 2211132 after ai_policy UPDATE grant for FOR SHARE. Runtime policy mutation privilege requires hardening before acceptance. Atomic approval 99ecb38, review tests 438856a, human controls 9eecda429068b0f8701b070b933155fe5bf6c3d2, run/draft control fence 8c81b1e25fd6400eb6890793b0514df292cd65b4. OPEN: consistent lock ordering across approval/run/control, tool control fence, audit controls/rejections, immutable edit versions and stale context, revoke tests, UI/API, global/account kill switches, full regression. No live or merge.
+
+
+## Immutable review checkpoint
+f569fbc411438ed4c517dbcdcf3bc9309173e8d8 adds immutable human edits and latest-version fence; f24f08f425255299190b2612b63805210d9adc1e extends PG test for stale versions, opt-out/handoff and post-review edit denial. Execution pending. Approval currently inserts message/outbox directly in same transaction; refactor to shared reactive reply primitive remains OPEN. Browser/API, stale conversation context, revoke/concurrency, audit, timeout/provider failure and full regression remain OPEN. Last owner evidence 371/371 at 2211132. No live/merge.
