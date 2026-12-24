@@ -2878,3 +2878,37 @@ def test_max_roundtrip(db,http_status,expected):
         assert revoke_account(pool,owner,t,account,uuid4())
         with pytest.raises(HTTPException) as exc:ingest(pool,opaque,secret,payload)
         assert exc.value.status_code==404
+
+
+def test_max_provision_atomic(db):
+    from backend.max_provision import provision
+    from backend.credentials import Keyring,load
+    t,foreign,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX provision'),(%s,'foreign')",(t,foreign))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    outsider=service_identity(db,foreign)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    secret=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0]) as conn:
+        with pytest.raises(ValueError):
+            provision(conn,t,owner,outsider,99,b"test-token",secret,ring)
+        account,opaque=provision(conn,t,owner,service,99,b"test-token",secret,ring)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            provision(conn,t,owner,service,99,b"other-token",secret,ring)
+        for table in ("channel_account","encrypted_credential","max_installation"):
+            assert conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+        with pytest.raises(RuntimeError):
+            with conn.transaction():
+                provision(conn,t,owner,service,100,b"rollback-token",secret,ring)
+                raise RuntimeError("rollback probe")
+        assert conn.execute("SELECT count(*) FROM channel_account WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+    with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
+        assert load(pool,service,t,account,"max",ring)==b"test-token"
+        from backend.auth import AccessDenied
+        with pytest.raises(AccessDenied):
+            load(pool,outsider,t,account,"max",ring)
+        with tenant_transaction(pool,foreign) as conn:
+            assert conn.execute("SELECT count(*) FROM encrypted_credential WHERE account_id=%s",(account,)).fetchone()==(0,)
