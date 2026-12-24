@@ -72,3 +72,18 @@ def test_accessibility_static(monkeypatch):
     assert 'name="viewport"' in html
     css=client.get("/ui/style.css").text
     assert ':focus-visible' in css and 'max-width:100%' in css
+
+
+@pytest.mark.parametrize("route",["accounts/telegram","accounts/"+str(uuid4())+"/revoke","dialogs/"+str(uuid4())+"/messages","queues/outbox/"+str(uuid4())+"/replay-preview","queues/outbox/"+str(uuid4())+"/replay"])
+@pytest.mark.parametrize("prefix",["/ui/","/api/v1/ui/"])
+def test_mutations_reject_foreign_origin(route,prefix):
+    client=TestClient(create_app(browser_config=(None,None,"https://testserver",b"pepper")),base_url="https://testserver")
+    response=client.post(prefix+route,json={},headers={"Origin":"https://evil.example"})
+    assert response.status_code==403
+    if prefix.startswith("/api"):
+        assert response.json()["request_id"]==response.headers["X-Request-ID"]
+
+def test_mutation_duplicate_json():
+    client=TestClient(create_app(browser_config=(None,None,"https://testserver",b"pepper")),base_url="https://testserver")
+    response=client.post("/api/v1/ui/accounts/telegram",content='{"token":"a","token":"b","request_key":"x"}',headers={"Origin":"https://testserver","Content-Type":"application/json","X-CSRF-Token":"x"})
+    assert response.status_code==422
