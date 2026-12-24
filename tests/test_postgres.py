@@ -3003,3 +3003,47 @@ def test_ai_budget_draft_only(db):
         with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,new,"Another edit")
         with tenant_transaction(pool,t) as conn:
             assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(2,)
+
+
+def test_ai_review_http(db,delivery_case):
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from fastapi.testclient import TestClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    name="ai-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        provision(conn,owner,name,"long-test-password")
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
+            base="/ui/ai/"+str(account)+"/"
+            assert client.get("/ui/ai?account="+str(account)).status_code==200
+            assert str(draft) in client.get("/ui/ai?account="+str(account)).text
+            data={"body_hash":digest,"request_key":str(uuid4())}
+            path=base+str(draft)+"/approve"
+            assert client.post(path,data={**data,"csrf":csrf},headers={"Origin":"https://evil.invalid"}).status_code==403
+            assert client.post(path,data={**data,"csrf":"wrong"},headers=headers).status_code==403
+            for op in ("handoff","opt-out"):
+                assert client.post(base+str(conv)+"/"+op,data={"enabled":"true","csrf":csrf},headers=headers,follow_redirects=False).status_code==303
+                assert client.post(path,data={**data,"csrf":csrf},headers=headers).status_code==409
+                assert client.post(base+str(conv)+"/"+op,data={"enabled":"false","csrf":csrf},headers=headers,follow_redirects=False).status_code==303
+            with tenant_transaction(pool,t) as conn:
+                assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before
+            assert client.post(path,data={**data,"csrf":csrf},headers=headers,follow_redirects=False).status_code==303
+            assert client.post("/api/v1"+path,json=data,headers=headers).status_code==200
+            assert client.post("/api/v1"+base+str(draft)+"/reject",json=data,headers=headers).status_code==409
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+1
