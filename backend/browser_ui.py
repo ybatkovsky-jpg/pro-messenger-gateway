@@ -22,6 +22,10 @@ TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="
 {% else %}<nav aria-label="Разделы">{% for path,label in links %}<a href="{{ path }}">{{ label }}</a>{% endfor %}</nav>
 {% if tenants %}<form method="post" action="/session/tenant"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Организация <select name="tenant_id">{% for tenant in tenants %}<option value="{{ tenant }}">{{ tenant }}</option>{% endfor %}</select></label><button>Выбрать</button></form>{% endif %}
 {% if queue_kinds %}<nav aria-label="Типы очередей">{% for kind in queue_kinds %}<a href="/ui/queues?kind={{ kind }}">{{ kind }}</a>{% endfor %}</nav>{% endif %}{% if rows %}<table><caption>{{ title }}</caption><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody></table>{% else %}<p>Нет данных для отображения.</p>{% endif %}
+{% if setup_form %}<form method="post" action="/ui/accounts/telegram"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ request_key }}"><label>Токен Telegram <input name="token" type="password" required maxlength="150" autocomplete="off"></label><button>Подключить канал</button></form>{% endif %}
+{% for account in revoke_accounts or [] %}<form method="post" action="/ui/accounts/{{ account }}/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ revoke_keys[account] }}"><label><input type="checkbox" name="confirmation" value="revoke" required>Подтверждаю отключение канала {{ account }}</label><button>Отключить канал</button></form>{% endfor %}
+{% if reply_dialog %}<form method="post" action="/ui/dialogs/{{ reply_dialog }}/messages"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ request_key }}"><label>Ответ <textarea name="body" required maxlength="4096"></textarea></label><button>Отправить</button></form>{% endif %}
+{% if replay_disabled %}<p>Повторная отправка недоступна без подтверждения отсутствия доставки.</p>{% endif %}
 {% if next_url %}<p><a href="{{ next_url }}">Следующая страница</a></p>{% endif %}<form method="post" action="/session/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Выйти</button></form>{% endif %}
 </main></body></html>""")
 LINKS=[("/ui","Обзор"),("/ui/tenants","Организации"),("/ui/accounts","Каналы Telegram"),("/ui/dialogs","Диалоги"),("/ui/queues","Очереди и доставка"),("/ui/audit","Журнал аудита")]
@@ -94,7 +98,7 @@ async def tenant(request:Request):
 
 @router.get("/ui/style.css")
 def style():
-    return secure(Response("*{box-sizing:border-box}body{font:1rem system-ui;color:#172033;background:#fff;margin:clamp(.75rem,4vw,2rem)}input,select,button{max-width:100%}a,td{overflow-wrap:anywhere}main{max-width:70rem;margin:auto}nav,label{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}a{color:#174a88}button,input,select{font:inherit;padding:.5rem}td{padding:.5rem;overflow-wrap:anywhere}table{width:100%;table-layout:fixed}:focus-visible{outline:3px solid #174a88;outline-offset:3px}",media_type="text/css"))
+    return secure(Response("*{box-sizing:border-box}body{font:1rem system-ui;color:#172033;background:#fff;margin:clamp(.75rem,4vw,2rem)}input,select,button,textarea{max-width:100%}a,td{overflow-wrap:anywhere}main{max-width:70rem;margin:auto}nav,label{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}a{color:#174a88}button,input,select{font:inherit;padding:.5rem}td{padding:.5rem;overflow-wrap:anywhere}table{width:100%;table-layout:fixed}:focus-visible{outline:3px solid #174a88;outline-offset:3px}",media_type="text/css"))
 
 @router.get("/ui")
 @router.get("/ui/tenants")
@@ -110,6 +114,7 @@ def shell(request:Request):
     if path=="/ui/audit" and role not in ("owner","admin","auditor"):return page("Доступ запрещён",403,error="Недостаточно прав")
     links=[x for x in LINKS if x[0]!="/ui/audit" or role in ("owner","admin","auditor")]
     rows=[]
+    items=[]
     next_url=None
     if tenant is not None and path not in ("/ui","/ui/tenants"):
         try:
@@ -119,7 +124,7 @@ def shell(request:Request):
         except ValueError:return page("Ошибка запроса",422,error="Недействительный курсор или лимит")
         except (DatabaseError,PoolTimeout):return page("Сервис недоступен",503,error="Повторите позже")
         except AccessDenied:return page("Доступ запрещён",403,error="Недостаточно прав")
-    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows,next_url=next_url,queue_kinds=[k for k in QUEUE_SOURCES if k!="cleanup" or role!="operator"] if path=="/ui/queues" else [])
+    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows,next_url=next_url,setup_form=path=="/ui/accounts" and role in ("owner","admin"),request_key=uuid4(),revoke_accounts=[x["id"] for x in items] if path=="/ui/accounts" and role in ("owner","admin") else [],revoke_keys={x["id"]:uuid4() for x in items} if path=="/ui/accounts" else {},replay_disabled=path=="/ui/queues",queue_kinds=[k for k in QUEUE_SOURCES if k!="cleanup" or role!="operator"] if path=="/ui/queues" else [])
 
 def read_rows(pool,user,tenant,role,path,dialog=None):
     if role=="operator":
@@ -154,7 +159,7 @@ def detail(request:Request,dialog:UUID):
     try:rows=read_rows(config(request)[1],user,tenant,members[tenant],"detail",dialog)
     except AccessDenied:return page("Диалог не найден",404)
     if not rows:return page("Диалог не найден",404)
-    return page("История сообщений",links=[("/ui/dialogs","Диалоги")],csrf=request.cookies.get(CSRF,""),rows=rows)
+    return page("История сообщений",links=[("/ui/dialogs","Диалоги")],csrf=request.cookies.get(CSRF,""),rows=rows,reply_dialog=dialog if members[tenant] in ("owner","admin","operator") else None,request_key=uuid4())
 
 
 
