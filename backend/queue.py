@@ -4,16 +4,16 @@ import json
 import random
 from uuid import uuid4
 from psycopg.types.json import Jsonb
-from backend.tenant import tenant_transaction
+from backend.auth import _authorized_transaction
 
 MAX_ATTEMPTS = 5
 
 class PayloadConflict(ValueError):
     pass
 
-def receive(pool, tenant, account, provider, key, payload):
+def receive(pool,user,tenant, account, provider, key, payload):
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-    with tenant_transaction(pool, tenant) as conn:
+    with _authorized_transaction(pool,user,tenant,"queue.receive") as conn:
         row = conn.execute("""INSERT INTO inbox_event(tenant_id,id,account_id,provider,event_key,payload,payload_hash)
           VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,provider,event_key) DO NOTHING RETURNING id""",
           (tenant,uuid4(),account,provider,key,Jsonb(payload),digest)).fetchone()
@@ -24,8 +24,8 @@ def receive(pool, tenant, account, provider, key, payload):
             raise PayloadConflict(key)
         return row[0], False
 
-def materialize(pool, tenant, event, account, conversation, body, after_message=lambda: None):
-    with tenant_transaction(pool,tenant) as conn:
+def materialize(pool,user,tenant, event, account, conversation, body, after_message=lambda: None):
+    with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
         row = conn.execute("SELECT status,account_id FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
         if not row or row[0] != "pending":
             return None
@@ -39,10 +39,10 @@ def materialize(pool, tenant, event, account, conversation, body, after_message=
         conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
         return message
 
-def claim(pool, tenant, lease_seconds=60):
+def claim(pool,user,tenant, lease_seconds=60):
     if lease_seconds <= 0:
         raise ValueError("positive lease required")
-    with tenant_transaction(pool,tenant) as conn:
+    with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
         # Expired external calls may have succeeded. Quarantine rather than blindly resend.
         expired = conn.execute("""SELECT message_id,lease_token FROM outbox WHERE tenant_id=%s
           AND status='processing' AND lease_expires_at<=clock_timestamp() FOR UPDATE SKIP LOCKED""",(tenant,)).fetchall()
@@ -60,7 +60,7 @@ def claim(pool, tenant, lease_seconds=60):
         conn.execute("INSERT INTO delivery_attempt(tenant_id,message_id,lease_token,attempt,status) VALUES (%s,%s,%s,%s,'processing')",(tenant,message,token,attempts+1))
         return message,token,attempts+1
 
-def finish(pool,tenant,job,outcome,retry_after=0):
+def finish(pool,user,tenant,job,outcome,retry_after=0):
     message,token,attempt=job
     if outcome not in ("accepted","retry","failed","uncertain"):
         raise ValueError("unknown outcome")
@@ -69,7 +69,7 @@ def finish(pool,tenant,job,outcome,retry_after=0):
     if outcome=="retry":
         status="failed" if attempt>=MAX_ATTEMPTS else "pending"
         delay=max(retry_after,min(300,2**attempt+random.random()))
-    with tenant_transaction(pool,tenant) as conn:
+    with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
         row=conn.execute("""UPDATE outbox SET status=%s,lease_token=NULL,lease_expires_at=NULL,
           next_attempt_at=clock_timestamp()+%s*interval '1 second',last_error=%s
           WHERE tenant_id=%s AND message_id=%s AND lease_token=%s AND status='processing'
@@ -81,8 +81,8 @@ def finish(pool,tenant,job,outcome,retry_after=0):
           ("failed" if status=="failed" else outcome,tenant,message,token))
         return True
 
-def work_once(pool,tenant,sender):
-    job=claim(pool,tenant)
+def work_once(pool,user,tenant,sender):
+    job=claim(pool,user,tenant)
     if not job:
         return False
     # claim transaction and pool checkout ended before external call.
@@ -90,4 +90,4 @@ def work_once(pool,tenant,sender):
         outcome,retry_after=sender(job[0])
     except Exception:
         outcome,retry_after="uncertain",0
-    return finish(pool,tenant,job,outcome,retry_after)
+    return finish(pool,user,tenant,job,outcome,retry_after)
