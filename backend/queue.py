@@ -64,6 +64,17 @@ def claim(pool,user,tenant, lease_seconds=60,*,telegram_only=False,max_only=Fals
         if not row:
             return None
         message,attempts=row
+        if max_only:
+            route=conn.execute("""SELECT m.account_id,c.external_chat_id FROM message m JOIN conversation c
+              ON c.tenant_id=m.tenant_id AND c.account_id=m.account_id AND c.id=m.conversation_id
+              WHERE m.tenant_id=%s AND m.id=%s""",(tenant,message)).fetchone()
+            account,chat=route
+            # Nonblocking account-scoped serialization avoids waiting with an outbox lock.
+            if not conn.execute("SELECT pg_try_advisory_xact_lock(718202607,hashtext(%s))",(str(tenant)+":"+str(account),)).fetchone()[0]:return None
+            conn.execute("DELETE FROM max_rate_reservation WHERE tenant_id=%s AND account_id=%s AND reserved_at<=clock_timestamp()-interval '1 second'",(tenant,account))
+            total,dialog=conn.execute("SELECT count(*),count(*) FILTER (WHERE chat_id=%s) FROM max_rate_reservation WHERE tenant_id=%s AND account_id=%s",(chat,tenant,account)).fetchone()
+            if total>=30 or dialog>=2:return None
+            conn.execute("INSERT INTO max_rate_reservation(tenant_id,account_id,id,chat_id) VALUES (%s,%s,%s,%s)",(tenant,account,uuid4(),chat))
         token=uuid4()
         conn.execute("""UPDATE outbox SET status='processing',attempts=attempts+1,lease_token=%s,
           lease_expires_at=clock_timestamp()+%s*interval '1 second' WHERE tenant_id=%s AND message_id=%s""",(token,lease_seconds,tenant,message))
