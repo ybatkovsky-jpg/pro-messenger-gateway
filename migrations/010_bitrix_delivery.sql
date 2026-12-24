@@ -21,4 +21,4 @@ GRANT SELECT,INSERT,UPDATE ON bitrix_delivery TO gateway_runtime;
 REVOKE DELETE,TRUNCATE ON bitrix_delivery FROM gateway_runtime;
 INSERT INTO bitrix_delivery(tenant_id,message_id)
 SELECT m.tenant_id,m.id FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id
-WHERE a.provider='telegram' AND m.direction='inbound' AND m.inbound_provider_message_id IS NOT NULL AND m.inbound_sender_id IS NOT NULL AND m.inbound_sent_at IS NOT NULL;
+WHERE a.provider='telegram' AND m.direction='inbound' AND m.inbound_provider_message_id IS NOT NULL AND m.inbound_sender_id IS NOT NULL AND m.inbound_sent_at IS NOT NULL ON CONFLICT (tenant_id,message_id) DO NOTHING;
