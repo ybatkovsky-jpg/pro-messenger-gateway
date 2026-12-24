@@ -12,12 +12,12 @@ MAX_ATTEMPTS = 5
 class PayloadConflict(ValueError):
     pass
 
-def receive(pool,user,tenant, account, provider, key, payload):
+def receive(pool,user,tenant, account, provider, key, payload,*,telegram_webhook=False):
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     with _authorized_transaction(pool,user,tenant,"queue.receive") as conn:
-        row = conn.execute("""INSERT INTO inbox_event(tenant_id,id,account_id,provider,event_key,payload,payload_hash)
-          VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,provider,event_key) DO NOTHING RETURNING id""",
-          (tenant,uuid4(),account,provider,key,Jsonb(payload),digest)).fetchone()
+        row = conn.execute("""INSERT INTO inbox_event(tenant_id,id,account_id,provider,event_key,payload,payload_hash,telegram_webhook)
+          VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,provider,event_key) DO NOTHING RETURNING id""",
+          (tenant,uuid4(),account,provider,key,Jsonb(payload),digest,telegram_webhook)).fetchone()
         if row:
             _append(conn,user,tenant,"queue.receive",row[0])
             return row[0], True
@@ -29,9 +29,11 @@ def receive(pool,user,tenant, account, provider, key, payload):
 
 def materialize(pool,user,tenant, event, account, conversation, body, after_message=lambda: None):
     with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
-        row = conn.execute("SELECT status,account_id FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
+        row = conn.execute("SELECT status,account_id,telegram_webhook FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
         if not row or row[0] != "pending":
             return None
+        if row[2]:
+            raise ValueError("use telegram ingress materializer")
         if row[1] != account:
             raise ValueError("event account mismatch")
         message = uuid4()
