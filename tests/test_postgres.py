@@ -2716,3 +2716,51 @@ def test_revoke_crm_pending(db,delivery_case):
     assert not work_once(pool,service,t,i,client)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT status,lease_token FROM crm_operation WHERE tenant_id=%s AND id=%s",(t,op)).fetchone()==("failed",None)
+
+
+def test_browser_concurrent_logout_switch(db,delivery_case):
+    from backend.browser_auth import anonymous,login,logout,switch,principal,AuthError
+    from backend.provision_browser import provision
+    from threading import Barrier
+    case,_=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    name="race-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        token,csrf=anonymous(browser)
+        token,csrf=login(browser,token,csrf,name,"long-test-password","127.0.0.1",secrets.token_bytes(32))
+        barrier=Barrier(2)
+        def run(action):
+            barrier.wait(timeout=10)
+            try:
+                action()
+                return True
+            except AuthError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            a=executor.submit(run,lambda:logout(browser,token,csrf))
+            b=executor.submit(run,lambda:switch(browser,token,csrf,t))
+            assert sorted([a.result(timeout=15),b.result(timeout=15)])==[False,True]
+        with pytest.raises(AuthError):principal(browser,token)
+
+def test_browser_throttle_concurrent_login(db):
+    from backend.browser_auth import anonymous,login,AuthError
+    from threading import Barrier
+    import hmac
+    name="missing-"+uuid4().hex
+    pepper=secrets.token_bytes(32)
+    with browser_login_pool(db) as browser:
+        sessions=[anonymous(browser) for _ in range(6)]
+        barrier=Barrier(6)
+        def attempt(pair):
+            barrier.wait(timeout=10)
+            try:login(browser,*pair,name,"invalid-password","127.0.0.1",pepper)
+            except AuthError as exc:return str(exc)
+            pytest.fail("unknown login accepted")
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            errors=list(executor.map(attempt,sessions))
+        assert sum("Слишком" in e for e in errors)==1
+        with psycopg.connect(db[0]) as conn:
+            bucket=hmac.digest(pepper,("login:"+name).encode(),"sha256")
+            assert conn.execute("SELECT failures FROM login_throttle WHERE bucket=%s",(bucket,)).fetchone()==(5,)
