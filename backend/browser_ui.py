@@ -299,3 +299,99 @@ def chronological_page(request,user,tenant,role,path):
         raw=ts.isoformat()+"|"+str(uid)
         next_cursor=raw+"|"+cursor_signature(pepper,user,tenant,role,scope,raw)
     return [dict(zip(fields,row)) for row in rows[:limit]],next_cursor
+
+
+# Shared mutation boundary for JSON and HTML.
+async def mutation_data(request,keys,is_json):
+    if request.headers.getlist("origin")!=[config(request)[2]]:
+        raise auth.AuthError("Недействительный источник запроса")
+    if not is_json:
+        data=await form(request,(*keys,"csrf"))
+        return data,data.pop("csrf")
+    import json
+    if request.headers.get("content-type","").split(";")[0]!="application/json":
+        raise ValueError("invalid content type")
+    body=bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body)>32768:raise ValueError("body too large")
+    def unique(pairs):
+        result=dict(pairs)
+        if len(result)!=len(pairs):raise ValueError("duplicate key")
+        return result
+    data=json.loads(body,object_pairs_hook=unique)
+    if not isinstance(data,dict) or set(data)!=set(keys) or any(type(v)!=str for v in data.values()):
+        raise ValueError("invalid schema")
+    csrf=request.headers.getlist("x-csrf-token")
+    if len(csrf)!=1:raise auth.AuthError("Недействительный CSRF")
+    return data,csrf[0]
+
+def mutation_principal(request,csrf):
+    pool=config(request)[0]
+    if not isinstance(csrf,str) or not csrf:raise auth.AuthError("Недействительный CSRF")
+    with pool.connection() as conn,conn.transaction():
+        auth._session(conn,request.cookies.get(COOKIE),csrf,lock=True)
+    user,tenant,members=auth.principal(pool,request.cookies.get(COOKIE))
+    if tenant is None:raise AccessDenied("tenant required")
+    return user,tenant,members[tenant]
+
+@router.post("/api/v1/ui/accounts/telegram")
+@router.post("/ui/accounts/telegram")
+@router.post("/api/v1/ui/accounts/{object_id}/revoke")
+@router.post("/ui/accounts/{object_id}/revoke")
+@router.post("/api/v1/ui/dialogs/{object_id}/messages")
+@router.post("/ui/dialogs/{object_id}/messages")
+@router.post("/api/v1/ui/queues/{kind}/{object_id}/replay-preview")
+@router.post("/ui/queues/{kind}/{object_id}/replay-preview")
+@router.post("/api/v1/ui/queues/{kind}/{object_id}/replay")
+@router.post("/ui/queues/{kind}/{object_id}/replay")
+async def mutate(request:Request,object_id:str=None,kind:str=None):
+    from backend.account_setup import setup_telegram,SetupConflict,SetupError
+    from backend.account_lifecycle import revoke_account
+    from backend.auth import reactive_reply,ReplyConflict
+    from backend.replay import preview,confirm,ReplayUnavailable
+    is_json=request.url.path.startswith("/api/")
+    operation=request.url.path.rsplit("/",1)[1]
+    keys={"telegram":("token","request_key"),"revoke":("request_key","confirmation"),"messages":("body","request_key"),"replay-preview":(),"replay":("confirmation","request_key","reason_code")}[operation]
+    def error(status,code,message):
+        return api_response(status=status,code=code,message=message) if is_json else page("Ошибка",status,error=message)
+    try:
+        data,csrf=await mutation_data(request,keys,is_json)
+        user,tenant,role=await run_in_threadpool(mutation_principal,request,csrf)
+        pool=config(request)[1]
+        if operation!="messages" and role not in ("owner","admin"):raise AccessDenied()
+        if operation=="messages" and role not in ("owner","admin","operator"):raise AccessDenied()
+        key=UUID(data["request_key"]) if "request_key" in data else None
+        obj=UUID(object_id) if object_id else None
+        if operation=="telegram":
+            setup=getattr(request.app.state,"telegram_setup_config",None)
+            if setup is None:return error(503,"unavailable","Регистрация недоступна")
+            service,ring,get_me=setup
+            account,created=await run_in_threadpool(setup_telegram,pool,user,tenant,service,ring,get_me,data["token"],key,config(request)[3])
+            result={"id":account};status=201 if created else 200;destination="/ui/accounts"
+        elif operation=="revoke":
+            if data["confirmation"]!="revoke":raise ValueError()
+            await run_in_threadpool(revoke_account,pool,user,tenant,obj,key)
+            result={"id":obj};status=200;destination="/ui/accounts"
+        elif operation=="messages":
+            def reply():
+                with pool.connection() as conn,conn.transaction():
+                    conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(tenant),))
+                    row=conn.execute("SELECT account_id FROM conversation WHERE tenant_id=%s AND id=%s",(tenant,obj)).fetchone()
+                if not row:raise LookupError()
+                try:return reactive_reply(pool,user,tenant,row[0],obj,data["body"],key)
+                except AccessDenied:raise LookupError() from None
+            mid,created=await run_in_threadpool(reply)
+            result={"id":mid};status=202 if created else 200;destination="/ui/dialogs/"+str(obj)
+        else:
+            if kind!="outbox":raise ReplayUnavailable()
+            if operation=="replay-preview":await run_in_threadpool(preview,pool,user,tenant,obj,request.cookies.get(COOKIE))
+            else:await run_in_threadpool(confirm,pool,user,tenant,obj,request.cookies.get(COOKIE),data["confirmation"],key,data["reason_code"])
+            raise ReplayUnavailable()
+        return api_response(result,status=status) if is_json else secure(RedirectResponse(destination,303))
+    except auth.AuthError:return error(403,"forbidden","Недействительная сессия или CSRF")
+    except LookupError:return error(404,"not_found","Объект не найден")
+    except AccessDenied:return error(403,"forbidden","Недостаточно прав")
+    except (SetupConflict,ReplyConflict,ReplayUnavailable):return error(409,"conflict","Операция недоступна или конфликт запроса")
+    except (ValueError,SetupError):return error(422,"invalid","Недействительные данные")
+    except (DatabaseError,PoolTimeout):return error(503,"unavailable","Сервис недоступен")
