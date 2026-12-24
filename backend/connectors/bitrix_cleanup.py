@@ -27,9 +27,9 @@ def work_once(pool,user,tenant,installation,ring,client):
             with httpx.Client(transport=client._transport,timeout=10,follow_redirects=False,trust_env=False) as http:
                 response=http.post("https://"+domain+"/rest/"+method,json={**params,"auth":token})
             data=response.json()
-            if response.status_code in (401,403) or data.get("error") in ("expired_token","invalid_token","NO_AUTH_FOUND"):
+            if response.status_code in (401,403) or data.get("error") in ("expired_token","invalid_token","NO_AUTH_FOUND","APPLICATION_NOT_FOUND"):
                 outcome="unavailable"
-            elif response.status_code==200 and not data.get("error") and data.get("result") is True:
+            elif response.status_code==200 and not data.get("error") and _confirmed(kind,data.get("result")):
                 outcome="accepted"
             elif 400<=response.status_code<500 and response.status_code not in (408,429):
                 outcome="failed"
@@ -40,3 +40,9 @@ def work_once(pool,user,tenant,installation,ring,client):
             WHERE tenant_id=%s AND id=%s AND lease_token=%s AND status='processing' AND lease_expires_at>clock_timestamp() RETURNING id""",(outcome,tenant,mid,lease)).fetchone()
         if changed:_append(conn,user,tenant,"queue.process",mid,result="success" if outcome=="accepted" else "failed")
     return True
+
+
+def _confirmed(kind,result):
+    if kind=="unbind":return isinstance(result,dict) and type(result.get("count")) is int and result["count"]>0
+    if kind=="unregister":return isinstance(result,dict) and result.get("result") is True
+    return kind=="deactivate" and result is True
