@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 4]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 5]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 4
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 5
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"005_failure.sql"
+    p=tmp_path/"006_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='005_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='006_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -274,16 +274,16 @@ def identities(db,seeded):
     return users
 
 @pytest.mark.parametrize("role,allowed",[
-    ("owner",{"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write"}),
-    ("admin",{"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write"}),
-    ("operator",{"conversation.read","message.read","message.send"}),
-    ("auditor",{"tenant.read","conversation.read","message.read","audit.read"}),
+    ("owner",{"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read"}),
+    ("admin",{"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read"}),
+    ("operator",{"conversation.read","message.read","message.send","consent.read"}),
+    ("auditor",{"tenant.read","conversation.read","message.read","audit.read","consent.read"}),
     ("service",{"queue.receive","queue.process","credential.read","audit.write"}),
 ])
 def test_authorization_matrix(db,seeded,identities,role,allowed):
     from backend.auth import _authorized_transaction,AccessDenied
     a,b,*_=seeded
-    actions={"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","queue.receive","queue.process","credential.manage","credential.read","audit.read","audit.write","unknown"}
+    actions={"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","queue.receive","queue.process","credential.manage","credential.read","audit.read","audit.write","consent.manage","consent.read","unknown"}
     with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
         for action in actions:
             if action in allowed:
@@ -479,3 +479,73 @@ def test_audit_business_atomicity(db,seeded,identities,monkeypatch):
             create_account(pool,owner,a,denied,"telegram","rollback-account")
         with psycopg.connect(db[0]) as admin:
             assert admin.execute("SELECT id FROM channel_account WHERE tenant_id=%s AND id=%s",(a,denied)).fetchone() is None
+
+
+def test_consent_lifecycle(db,seeded,identities):
+    from backend.consent import grant,revoke,check,ConsentError
+    from backend.auth import send_proactive,send_message,AccessDenied
+    from backend.audit import read
+    a,b,account,chat,msg=seeded
+    owner,operator=identities["owner"],identities["operator"]
+    def counts():
+        with psycopg.connect(db[0]) as conn:
+            return tuple(conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s",(a,)).fetchone()[0] for table in ("message","outbox"))
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        def deny(scope):
+            before=counts()
+            with pytest.raises(ConsentError):
+                send_proactive(pool,operator,a,account,chat,"private","consent-denied",scope)
+            assert counts()==before
+        deny("marketing")
+        foreign=grant(pool,identities["nonmember"],b,account,"telegram","chat","marketing","written")
+        deny("marketing")
+        first=grant(pool,owner,a,account,"telegram","chat","marketing","explicit_opt_in")
+        assert grant(pool,owner,a,account,"telegram","chat","marketing","written")==first
+        assert check(pool,operator,a,account,"telegram","chat","marketing")
+        deny("service_updates")
+        before=counts()
+        assert send_proactive(pool,operator,a,account,chat,"private","consent-allowed","marketing")
+        assert counts()==tuple(x+1 for x in before)
+        assert revoke(pool,owner,a,account,"telegram","chat","marketing")
+        assert not check(pool,operator,a,account,"telegram","chat","marketing")
+        deny("marketing")
+        assert send_message(pool,operator,a,account,chat,"reply","consent-reactive")
+        second=grant(pool,owner,a,account,"telegram","chat","marketing","written")
+        assert second!=first
+        pairs={(row[2],row[3]) for row in read(pool,owner,a)}
+        assert {("consent.grant",first),("consent.revoke",first),("consent.grant",second)} <= pairs
+        assert ("consent.grant",foreign) not in pairs
+        for role in ("operator","auditor","service"):
+            with pytest.raises(AccessDenied):
+                revoke(pool,identities[role],a,account,"telegram","chat","marketing")
+        with pytest.raises(AccessDenied):
+            check(pool,identities["service"],a,account,"telegram","chat","marketing")
+    with psycopg.connect(db[0]) as conn:
+        assert set(conn.execute("SELECT id,revoked_at IS NOT NULL FROM consent WHERE tenant_id=%s",(a,)).fetchall())=={(first,True),(second,False)}
+
+def test_consent_rls_and_rollback(db,seeded,identities,monkeypatch):
+    from backend.consent import grant,revoke
+    import backend.consent
+    a,b,account,chat,msg=seeded
+    owner=identities["owner"]
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        cid=grant(pool,owner,a,account,"telegram","rollback-subject","marketing","written")
+        def fail(*args,**kwargs):
+            raise RuntimeError("audit unavailable")
+        monkeypatch.setattr(backend.consent,"_append",fail)
+        with pytest.raises(RuntimeError):
+            revoke(pool,owner,a,account,"telegram","rollback-subject","marketing")
+        with pytest.raises(RuntimeError):
+            grant(pool,owner,a,account,"telegram","rollback-new","marketing","written")
+        with pool.connection() as conn:
+            assert conn.execute("SELECT * FROM consent").fetchall()==[]
+        with tenant_transaction(pool,a) as conn:
+            assert conn.execute("SELECT revoked_at FROM consent WHERE id=%s",(cid,)).fetchone()==(None,)
+            assert conn.execute("SELECT * FROM consent WHERE external_subject_id='rollback-new'").fetchall()==[]
+            assert conn.execute("SELECT * FROM consent WHERE tenant_id=%s",(b,)).fetchall()==[]
+            assert conn.execute("UPDATE consent SET revoked_at=now() WHERE tenant_id=%s",(b,)).rowcount==0
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute("INSERT INTO consent(tenant_id,id,account_id,provider,external_subject_id,scope,source) VALUES (%s,%s,%s,'telegram','denied','marketing','written')",(b,uuid4(),account))
+            for statement in ("DELETE FROM consent","TRUNCATE consent","UPDATE consent SET source='written'"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                    conn.execute(statement)
