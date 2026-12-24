@@ -3,11 +3,11 @@ from contextlib import contextmanager
 from uuid import UUID
 
 PERMISSIONS = {
-    "owner": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read"}),
-    "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read"}),
-    "operator": frozenset({"conversation.read","message.read","message.send","consent.read"}),
-    "auditor": frozenset({"tenant.read","conversation.read","message.read","audit.read","consent.read"}),
-    "service": frozenset({"queue.receive","queue.process","credential.read","audit.write"}),
+    "owner": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read","crm.request","crm.read"}),
+    "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write","consent.manage","consent.read","crm.request","crm.read"}),
+    "operator": frozenset({"conversation.read","message.read","message.send","consent.read","crm.request","crm.read"}),
+    "auditor": frozenset({"tenant.read","conversation.read","message.read","audit.read","consent.read","crm.read"}),
+    "service": frozenset({"queue.receive","queue.process","credential.read","audit.write","crm.read"}),
 }
 
 class AccessDenied(PermissionError):
