@@ -31,11 +31,9 @@ def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
                 ON CONFLICT DO NOTHING""",(tenant,account,conversation))
             flags=conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s FOR UPDATE",(tenant,account,conversation)).fetchone()
             if any(flags):raise AgentDenied("conversation blocked")
-            mid=uuid4()
-            conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body)
-                VALUES (%s,%s,%s,%s,'outbound',%s,%s)""",(tenant,account,conversation,mid,"ai:"+str(draft),body))
-            conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,mid))
-            _append(conn,user,tenant,"message.send",mid,request_id=request_key)
+            from backend.auth import _reactive_reply_locked
+            mid,created=_reactive_reply_locked(conn,user,tenant,account,conversation,body,draft)
+            if not created:raise AgentDenied("reply identity conflict")
         conn.execute("INSERT INTO ai_review(tenant_id,draft_id,actor_id,request_key,decision,body_hash,message_id) VALUES (%s,%s,%s,%s,%s,%s,%s)",(tenant,draft,user,request_key,decision,digest,mid))
         return mid,True
 
