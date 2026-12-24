@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 18]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 19]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 18
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 19
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"019_failure.sql"
+    p=tmp_path/"020_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='019_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='020_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2581,3 +2581,29 @@ def test_anonymous_cleanup(db):
         with psycopg.connect(db[0]) as conn:
             assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(old),)).fetchone()[0]==0
             assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(fresh),)).fetchone()[0]==1
+
+
+def test_telegram_account_setup(db,delivery_case):
+    from backend.account_setup import setup_telegram,SetupConflict
+    from backend.credentials import Keyring
+    case,_=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    token="987654321:"+secrets.token_urlsafe(32)
+    key=uuid4()
+    pepper=secrets.token_bytes(32)
+    calls=[]
+    def verify(value):
+        calls.append(value)
+        return {"id":987654321,"is_bot":True}
+    account,created=setup_telegram(pool,owner,t,service,ring,verify,token,key,pepper)
+    assert created
+    assert setup_telegram(pool,owner,t,service,ring,verify,token,key,pepper)==(account,False)
+    assert len(calls)==1
+    with pytest.raises(SetupConflict):
+        setup_telegram(pool,owner,t,service,ring,verify,token+"x",key,pepper)
+    with psycopg.connect(db[0]) as conn:
+        row=conn.execute("SELECT key_version,nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()
+        assert token.encode() not in bytes(row[2])
+        assert ring.decrypt(t,account,"telegram",*row)==token.encode()
+        assert conn.execute("SELECT octet_length(secret_hash) FROM telegram_installation WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()[0]==32
