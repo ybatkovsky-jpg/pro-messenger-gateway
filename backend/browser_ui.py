@@ -1,7 +1,7 @@
 from urllib.parse import parse_qsl
-from uuid import UUID
+from uuid import UUID,uuid4
 from fastapi import APIRouter,Request
-from fastapi.responses import HTMLResponse,RedirectResponse,Response
+from fastapi.responses import HTMLResponse,RedirectResponse,Response,JSONResponse
 from jinja2 import Environment,BaseLoader,select_autoescape
 from starlette.concurrency import run_in_threadpool
 from backend import browser_auth as auth
@@ -22,6 +22,7 @@ TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="
 </main></body></html>""")
 LINKS=[("/ui","Обзор"),("/ui/tenants","Организации"),("/ui/accounts","Каналы Telegram"),("/ui/dialogs","Диалоги"),("/ui/queues","Очереди и доставка"),("/ui/audit","Журнал аудита")]
 def secure(response):
+    response.headers.setdefault("X-Request-ID",str(uuid4()))
     response.headers.update({"Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"})
     return response
 
@@ -37,7 +38,8 @@ def config(request):
     return request.app.state.browser_config
 
 async def form(request,keys):
-    if request.headers.get("origin")!=config(request)[2]:raise auth.AuthError("Недействительный источник запроса")
+    origins=request.headers.getlist("origin")
+    if origins!=[config(request)[2]]:raise auth.AuthError("Недействительный источник запроса")
     if request.headers.get("content-type","").split(";")[0]!="application/x-www-form-urlencoded":raise auth.AuthError("Недействительный запрос")
     body=bytearray()
     async for chunk in request.stream():
@@ -144,3 +146,19 @@ def detail(request:Request,dialog:UUID):
     if not rows:return page("Диалог не найден",404)
     return page("История сообщений",links=[("/ui/dialogs","Диалоги")],csrf=request.cookies.get(CSRF,""),rows=rows)
 
+
+
+def api_response(data=None,status=200,code=None,message=None):
+    rid=str(uuid4())
+    payload={"request_id":rid}
+    if code:payload["error"]={"code":code,"message":message,"request_id":rid}
+    else:payload["data"]=data
+    from fastapi.encoders import jsonable_encoder
+    return secure(JSONResponse(jsonable_encoder(payload),status_code=status,headers={"X-Request-ID":rid}))
+
+@router.get("/api/v1/ui/session")
+def api_session(request:Request):
+    try:user,tenant,members=auth.principal(config(request)[0],request.cookies.get(COOKIE))
+    except auth.AuthError:return api_response(status=401,code="unauthenticated",message="Требуется вход")
+    role=members.get(tenant)
+    return api_response({"user_id":user,"tenant_id":tenant,"role":role,"permissions":["read"]+(["audit.read"] if role in ("owner","admin","auditor") else [])})
