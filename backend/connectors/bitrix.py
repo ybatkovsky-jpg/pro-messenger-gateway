@@ -59,6 +59,39 @@ class BitrixClient:
         except Exception:
             raise BitrixError("Bitrix REST failed") from None
 
+    def send_messages(self,token,payload):
+        try:
+            if "auth" in payload or len(payload["MESSAGES"])!=1:
+                return "failed",0
+            with httpx.Client(transport=self._transport,timeout=10,follow_redirects=False,trust_env=False) as client:
+                response=client.post("https://"+self.domain+"/rest/imconnector.send.messages",json={**payload,"auth":token})
+            code=response.status_code
+            if code==429 or 500<=code<=599:
+                raw=response.headers.get("Retry-After","0")
+                delay=int(raw) if raw.isascii() and raw.isdigit() and len(raw)<=8 else 0
+                return "retry",min(86400,delay)
+            if 400<=code<500 and code!=408:
+                return "failed",0
+            if code!=200:
+                return "uncertain",0
+            data=response.json()
+            if data.get("error"):
+                return "uncertain",0
+            result=data["result"]
+            items=result["DATA"]["RESULT"]
+            if result["SUCCESS"] is not True or not isinstance(items,list) or len(items)!=1:
+                return "uncertain",0
+            item=items[0]
+            sent=payload["MESSAGES"][0]
+            if item["SUCCESS"] is not True or item["message"]["id"]!=sent["message"]["id"] or item["chat"]["id"]!=sent["chat"]["id"]:
+                return "uncertain",0
+            session=item["session"]
+            if not all(str(session[k]).isdigit() and int(session[k])>0 for k in ("ID","CHAT_ID")):
+                return "uncertain",0
+            return "accepted",0
+        except Exception:
+            return "uncertain",0
+
     def verify(self,token):
         result=self._post("https://"+self.domain+"/rest/app.info",{"auth":token})
         if not isinstance(result.get("result"),dict) or result["result"].get("CODE")!=self.client_id:
