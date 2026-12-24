@@ -47,7 +47,7 @@ class BitrixClient:
             raise BitrixError("Bitrix authorization failed") from None
 
     def rest(self,method,token,params):
-        if method not in {"imopenlines.config.list.get","imconnector.register","imconnector.activate","imconnector.connector.data.set","imconnector.status"} or "auth" in params:
+        if method not in {"imopenlines.config.list.get","imconnector.register","imconnector.activate","imconnector.connector.data.set","imconnector.status","event.get","event.bind"} or "auth" in params:
             raise BitrixError("unsupported REST request")
         try:
             with httpx.Client(transport=self._transport,timeout=10,follow_redirects=False,trust_env=False) as client:
