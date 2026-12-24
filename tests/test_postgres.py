@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 11]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 13]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 11
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 13
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"012_failure.sql"
+    p=tmp_path/"014_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='012_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='014_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -1824,3 +1824,92 @@ def test_reply_rls_grants(db,reply_case):
         for statement in ("DELETE FROM bitrix_subscription","TRUNCATE bitrix_subscription","DELETE FROM bitrix_reply","TRUNCATE bitrix_reply","UPDATE bitrix_reply SET payload_hash='x'"):
             with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                 conn.execute(statement)
+
+
+@pytest.mark.parametrize("kind",["valid","wrong","cross","rollback","processing"])
+def test_lifecycle_uninstall(db,reply_case,kind,monkeypatch,caplog):
+    from urllib.parse import urlencode
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from backend.connectors import bitrix_lifecycle as lifecycle
+    from backend.queue import claim,finish
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    job=claim(pool,service,t,telegram_only=True) if kind=="processing" else None
+    data={k:v for k,v in fields.items() if k.startswith("auth[")}
+    data["event"]="ONAPPUNINSTALL"
+    data["data[CLEAN]"]="Y"
+    if kind=="wrong":data["auth[application_token]"]="wrong"
+    if kind=="rollback":
+        def fail(*a,**kw):raise RuntimeError("audit failure")
+        monkeypatch.setattr(lifecycle,"_append",fail)
+    app=create_app(bitrix_uninstall_config=(pool,service,foreign if kind=="cross" else t,i,ring,client))
+    good=kind in ("valid","processing")
+    with TestClient(app) as tc:
+        for _ in range(2):
+            response=tc.post("/bitrix/uninstall",content=urlencode(data),headers={"content-type":"application/x-www-form-urlencoded"})
+            assert response.status_code==(200 if good else 403)
+            assert auth["application_token"] not in response.text+caplog.text
+    if job:assert not finish(pool,service,t,job,"accepted",provider_message_id="42")
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM bitrix_installation").fetchone()==("uninstalled" if good else "active",)
+        assert conn.execute("SELECT count(*) FROM bitrix_cleanup").fetchone()[0]==(3 if good else 0)
+        assert conn.execute("SELECT status FROM outbox").fetchone()==("uncertain" if job else "failed" if good else "pending",)
+        assert conn.execute("SELECT count(*) FROM bitrix_reply").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM bitrix_receipt").fetchone()[0]==0
+    if good:
+        with pytest.raises(psycopg.Error),psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE bitrix_installation SET status='active',uninstalled_at=NULL WHERE tenant_id=%s AND id=%s",(t,i))
+
+@pytest.mark.parametrize("kind",["success","revoked","timeout"])
+def test_lifecycle_cleanup(db,reply_case,kind,caplog):
+    import httpx
+    from backend.connectors.bitrix_lifecycle import authorized_disable
+    from backend.connectors.bitrix_cleanup import work_once
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    assert authorized_disable(pool,owner,t,i)
+    calls=[]
+    def handler(request):
+        calls.append(request.url.path)
+        if kind=="timeout":raise httpx.ReadTimeout("secret "+auth["access_token"])
+        return httpx.Response(401 if kind=="revoked" else 200,json={"error":"expired_token"} if kind=="revoked" else {"result":True})
+    for _ in range(3):assert work_once(pool,service,t,i,ring,make(handler))
+    assert not work_once(pool,service,t,i,ring,make(handler))
+    assert len(calls)==3
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT DISTINCT status FROM bitrix_cleanup").fetchall()==[({"success":"accepted","revoked":"unavailable","timeout":"uncertain"}[kind],)]
+    assert auth["access_token"] not in caplog.text
+
+@pytest.mark.parametrize("kind",["success","retry","failed","timeout","stale"])
+def test_lifecycle_receipt(db,reply_case,kind,caplog):
+    import httpx,json
+    from urllib.parse import urlencode
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from backend.connectors.bitrix_receipts import work_once
+    from backend.queue import claim,finish
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    assert not work_once(pool,service,t,i,ring,client)
+    job=claim(pool,service,t,telegram_only=True)
+    assert finish(pool,service,t,job,"accepted",provider_message_id="42")
+    assert not finish(pool,service,t,job,"accepted",provider_message_id="42")
+    calls=[]
+    def handler(request):
+        calls.append(request.url.path)
+        data=json.loads(request.content)
+        assert data["MESSAGES"][0]["message"]["id"]==["42"]
+        if kind=="timeout":raise httpx.ReadTimeout("secret "+auth["access_token"])
+        if kind=="stale":
+            with psycopg.connect(db[0]) as conn:
+                conn.execute("UPDATE bitrix_receipt SET lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s",(t,))
+        return httpx.Response({"retry":429,"failed":400}.get(kind,200),json={"result":{"SUCCESS":True}})
+    assert work_once(pool,service,t,i,ring,make(handler))
+    assert not work_once(pool,service,t,i,ring,make(handler))
+    assert len(calls)==1
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,attempts FROM bitrix_receipt").fetchall()==[({"success":"accepted","retry":"pending","failed":"failed","timeout":"uncertain","stale":"uncertain"}[kind],1)]
+    assert auth["access_token"] not in caplog.text
