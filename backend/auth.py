@@ -14,7 +14,7 @@ class AccessDenied(PermissionError):
     pass
 
 @contextmanager
-def authorized_transaction(pool, verified_user_id, requested_tenant_id, action):
+def _authorized_transaction(pool, verified_user_id, requested_tenant_id, action, account=None):
     """Only trusted authentication middleware may supply verified_user_id.
     Requested tenant is a selector, never proof of membership.
     Raw connection is for trusted repository code, not arbitrary client SQL.
@@ -30,4 +30,24 @@ def authorized_transaction(pool, verified_user_id, requested_tenant_id, action):
             if not row or action not in PERMISSIONS.get(row[0],frozenset()):
                 raise AccessDenied("access denied")
             conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(tenant),))
+            if row[0]=="operator":
+                if account is None or not conn.execute("SELECT 1 FROM membership_account WHERE tenant_id=%s AND user_id=%s AND account_id=%s",(tenant,user,account)).fetchone():
+                    raise AccessDenied("account denied")
             yield conn
+
+
+def read_messages(pool,user,tenant,account):
+    with _authorized_transaction(pool,user,tenant,"message.read",account) as conn:
+        return conn.execute("SELECT id,body FROM message WHERE tenant_id=%s AND account_id=%s",(tenant,account)).fetchall()
+
+def create_account(pool,user,tenant,account,provider,external_id):
+    with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,%s,%s)",(tenant,account,provider,external_id))
+
+def send_message(pool,user,tenant,account,conversation,body,key):
+    from uuid import uuid4
+    with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
+        mid=uuid4()
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound',%s,%s)",(tenant,account,conversation,mid,key,body))
+        conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,mid))
+        return mid
