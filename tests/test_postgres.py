@@ -2499,3 +2499,47 @@ def browser_login_pool(db):
                 yield pool
         finally:
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+
+
+@pytest.mark.parametrize("column,age",[("created_at","8 hours"),("last_seen_at","30 minutes"),("revoked_at","0 seconds")])
+def test_browser_session_expiry(db,delivery_case,column,age):
+    from backend.browser_auth import anonymous,login,principal,digest,AuthError
+    from backend.provision_browser import provision
+    case,_=delivery_case
+    _,t,_,owner,*_=case
+    name="expiry-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        token,csrf=anonymous(browser)
+        token,csrf=login(browser,token,csrf,name,"long-test-password","127.0.0.1",secrets.token_bytes(32))
+        assert principal(browser,token)[:2]==(owner,t)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute(sql.SQL("UPDATE browser_session SET {}=clock_timestamp()-%s::interval WHERE verifier=%s").format(sql.Identifier(column)),(age,digest(token)))
+        with pytest.raises(AuthError):principal(browser,token)
+
+def test_browser_tenant_rotation_and_reset(db,delivery_case):
+    from backend.browser_auth import anonymous,login,principal,switch,AuthError,digest
+    from backend.provision_browser import provision
+    case,_=delivery_case
+    _,t,foreign,owner,*_=case
+    name="rotation-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(foreign,owner))
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        token,csrf=anonymous(browser)
+        token,csrf=login(browser,token,csrf,name,"long-test-password","127.0.0.1",secrets.token_bytes(32))
+        assert principal(browser,token)[1] is None
+        new,newcsrf=switch(browser,token,csrf,t)
+        assert new!=token and newcsrf!=csrf
+        with pytest.raises(AuthError):principal(browser,token)
+        assert principal(browser,new)[:2]==(owner,t)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT count(DISTINCT created_at) FROM browser_session WHERE verifier IN (%s,%s)",(digest(token),digest(new))).fetchone()[0]==1
+            conn.execute("UPDATE membership SET active=false WHERE tenant_id=%s AND user_id=%s",(t,owner))
+        with pytest.raises(AuthError):principal(browser,new)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE membership SET active=true WHERE tenant_id=%s AND user_id=%s",(t,owner))
+            provision(conn,owner,name,"changed-test-password")
+        with pytest.raises(AuthError):principal(browser,new)
