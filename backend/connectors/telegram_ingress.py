@@ -111,6 +111,7 @@ def _materialize_locked(conn,user,tenant,event,row):
     mid=uuid4()
     conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
         VALUES (%s,%s,%s,%s,'inbound',%s,%s,%s,%s,%s)""",(tenant,account,conv[0],mid,str(event),body,provider_mid,sender,sent))
+    conn.execute("INSERT INTO bitrix_delivery(tenant_id,message_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",(tenant,mid))
     conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
     _append(conn,user,tenant,"queue.process",mid)
     return mid
