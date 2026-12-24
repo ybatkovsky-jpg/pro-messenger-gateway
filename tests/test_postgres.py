@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 3]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 4]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 3
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 4
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"004_failure.sql"
+    p=tmp_path/"005_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='004_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='005_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -393,3 +393,43 @@ def test_membership_account_rls_scope(db,seeded,identities):
             assert conn.execute("SELECT tenant_id,user_id,account_id FROM membership_account").fetchall()==[(b,foreign_user,foreign_account)]
         with pool.connection() as conn:
             assert conn.execute("SELECT * FROM membership_account").fetchall()==[]
+
+
+def test_credentials_and_audit(db,seeded,identities):
+    from backend.credentials import Keyring,store,load,rotate
+    from backend.audit import record,read
+    from backend.auth import AccessDenied
+    a,b,account,chat,msg=seeded
+    owner,service=identities["owner"],identities["service"]
+    key1,key2=secrets.token_bytes(32),secrets.token_bytes(32)
+    ring=Keyring({1:key1},1)
+    secret=secrets.token_bytes(32)
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        store(pool,owner,a,account,"telegram",ring,secret)
+        assert load(pool,service,a,account,"telegram",ring)==secret
+        rotate(pool,owner,a,account,"telegram",Keyring({1:key1,2:key2},2))
+        assert load(pool,service,a,account,"telegram",Keyring({2:key2},2))==secret
+        event=record(pool,service,a,"credential.read",account,"success",uuid4())
+        for role in ("owner","admin","auditor"):
+            assert read(pool,identities[role],a)[0][0]==event
+        for role in ("operator","service"):
+            with pytest.raises(AccessDenied):
+                read(pool,identities[role],a)
+        for role in ("operator","auditor"):
+            with pytest.raises(AccessDenied):
+                store(pool,identities[role],a,account,"telegram",ring,secret)
+            with pytest.raises(AccessDenied):
+                record(pool,identities[role],a,"credential.read",account,"success",uuid4())
+        with pytest.raises(AccessDenied):
+            load(pool,service,b,account,"telegram",ring)
+    with psycopg.connect(db[0]) as conn:
+        v,n,c=conn.execute("SELECT key_version,nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s",(a,)).fetchone()
+        assert v==2 and len(n)==12 and secret not in c
+    with psycopg.connect(db[1]) as conn:
+        conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(a),))
+        conn.execute("SELECT set_config('gateway.user_id',%s,true)",(str(service),))
+        assert conn.execute("SELECT id FROM audit_event").fetchall()==[(event,)]
+        conn.execute("INSERT INTO audit_event(tenant_id,id,actor_id,action,target_id,result,request_id) VALUES (%s,%s,%s,'queue.process',%s,'success',%s)",(a,uuid4(),service,account,uuid4()))
+        for statement in ("UPDATE audit_event SET result='failed'","DELETE FROM audit_event","TRUNCATE audit_event"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute(statement)
