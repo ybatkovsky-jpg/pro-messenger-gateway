@@ -22,6 +22,7 @@ def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
             if old[:4]!=(draft,user,decision,digest):raise AgentDenied("review conflict")
             return old[4],False
         if conn.execute("SELECT 1 FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(tenant,draft)).fetchone():raise AgentDenied("already reviewed")
+        if conn.execute("""SELECT 1 FROM ai_draft d JOIN ai_draft newer ON newer.tenant_id=d.tenant_id AND newer.run_id=d.run_id AND newer.version>d.version WHERE d.tenant_id=%s AND d.id=%s""",(tenant,draft)).fetchone():raise AgentDenied("stale draft version")
         mid=None
         if decision=="approved":
             if not active or generation!=current or status!="drafted":raise AgentDenied("draft unavailable")
@@ -52,3 +53,22 @@ def set_control(pool,user,tenant,account,conversation,*,opt_out=None,handoff=Non
             opted_out=COALESCE(%s,ai_conversation_control.opted_out),
             handed_off=COALESCE(%s,ai_conversation_control.handed_off)""",(tenant,account,conversation,opt_out,handoff,opt_out,handoff))
         return True
+
+
+def edit_draft(pool,user,tenant,account,draft,body):
+    if type(body) is not str or not body.strip() or len(body)>4096 or "\\x00" in body:raise AgentDenied("invalid draft")
+    with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
+        row=conn.execute("""SELECT d.run_id,d.version,r.conversation_id FROM ai_draft d JOIN ai_run r ON r.tenant_id=d.tenant_id AND r.id=d.run_id
+            JOIN channel_account a ON a.tenant_id=r.tenant_id AND a.id=r.account_id
+            WHERE d.tenant_id=%s AND d.id=%s AND r.account_id=%s AND r.status='drafted' AND a.active AND a.generation=r.generation
+            FOR UPDATE OF r FOR SHARE OF a""",(tenant,draft,account)).fetchone()
+        if not row:raise AgentDenied("draft unavailable")
+        run,version,conversation=row
+        if conn.execute("SELECT 1 FROM ai_draft d JOIN ai_review v ON v.tenant_id=d.tenant_id AND v.draft_id=d.id WHERE d.tenant_id=%s AND d.run_id=%s",(tenant,run)).fetchone():raise AgentDenied("already reviewed")
+        if conn.execute("SELECT max(version) FROM ai_draft WHERE tenant_id=%s AND run_id=%s",(tenant,run)).fetchone()[0]!=version:raise AgentDenied("stale draft version")
+        from backend.ai_agent import require_control
+        require_control(conn,tenant,account,conversation)
+        new=uuid4()
+        digest=hashlib.sha256(body.encode()).hexdigest()
+        conn.execute("INSERT INTO ai_draft(tenant_id,id,run_id,version,body,body_hash) VALUES (%s,%s,%s,%s,%s,%s)",(tenant,new,run,version+1,body,digest))
+        return new,digest
