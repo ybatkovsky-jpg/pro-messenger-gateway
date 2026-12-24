@@ -2695,7 +2695,7 @@ def test_revoke_bitrix_delivery_and_reply(db,reply_case):
     with TestClient(app) as tc:
         assert tc.post("/bitrix/handler",data=fields).status_code==403
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT status,lease_token FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,job[0])).fetchone()==("uncertain",None)
+        assert conn.execute("SELECT status,lease_token FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,job[0][0])).fetchone()==("uncertain",None)
         assert conn.execute("SELECT count(*) FROM bitrix_reply WHERE tenant_id=%s",(t,)).fetchone()[0]==0
 
 def test_revoke_crm_pending(db,delivery_case):
