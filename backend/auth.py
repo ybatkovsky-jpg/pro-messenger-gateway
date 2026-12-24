@@ -43,6 +43,8 @@ def read_messages(pool,user,tenant,account):
 def create_account(pool,user,tenant,account,provider,external_id):
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
         conn.execute("INSERT INTO channel_account VALUES (%s,%s,%s,%s)",(tenant,account,provider,external_id))
+        from backend.audit import _append
+        _append(conn,user,tenant,"account.manage",account)
 
 def send_message(pool,user,tenant,account,conversation,body,key):
     from uuid import uuid4
@@ -50,4 +52,6 @@ def send_message(pool,user,tenant,account,conversation,body,key):
         mid=uuid4()
         conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound',%s,%s)",(tenant,account,conversation,mid,key,body))
         conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,mid))
+        from backend.audit import _append
+        _append(conn,user,tenant,"message.send",mid)
         return mid
