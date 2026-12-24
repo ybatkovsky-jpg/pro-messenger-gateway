@@ -30,11 +30,11 @@ def receive(pool,user,tenant, account, provider, key, payload,*,telegram_webhook
 
 def materialize(pool,user,tenant, event, account, conversation, body, after_message=lambda: None):
     with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
-        row = conn.execute("SELECT status,account_id,telegram_webhook FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
+        row = conn.execute("SELECT status,account_id,telegram_webhook,max_webhook FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
         if not row or row[0] != "pending":
             return None
-        if row[2]:
-            raise ValueError("use telegram ingress materializer")
+        if row[2] or row[3]:
+            raise ValueError("use provider ingress materializer")
         if row[1] != account:
             raise ValueError("event account mismatch")
         if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND active FOR SHARE",(tenant,account)).fetchone():return None
