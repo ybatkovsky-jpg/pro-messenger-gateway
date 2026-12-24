@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 6]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 7]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 6
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 7
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"007_failure.sql"
+    p=tmp_path/"008_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='007_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='008_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -697,3 +697,62 @@ def test_telegram_retry_exhaustion(db,telegram_case):
     assert len(calls)==5
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT status FROM delivery_attempt WHERE tenant_id=%s AND message_id=%s ORDER BY attempt",(t,mid)).fetchall()==[("retry",)]*4+[("failed",)]
+
+
+def test_telegram_webhook_ingress(db):
+    import hashlib
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.connectors.telegram_ingress import materialize_telegram
+    from backend.queue import materialize
+    t,a,installation=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'webhook')",(t,))
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','bot')",(t,a))
+    user=service_identity(db,t)
+    secret=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO telegram_installation(opaque_id,tenant_id,account_id,service_user_id,secret_hash,bot_id) VALUES (%s,%s,%s,%s,%s,999)",(installation,t,a,user,hashlib.sha256(secret.encode()).digest()))
+    payload={"update_id":123,"message":{"message_id":456,"from":{"id":789,"is_bot":False},"chat":{"id":-12345},"date":1700000000,"text":"hello"}}
+    path=f"/v1/webhooks/telegram/{installation}"
+    headers={"X-Telegram-Bot-Api-Secret-Token":secret}
+    def counts():
+        with psycopg.connect(db[0]) as conn:
+            return tuple(conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s",(t,)).fetchone()[0] for table in ("inbox_event","conversation","message","outbox"))
+    with ConnectionPool(db[1],min_size=1,max_size=4) as pool,TestClient(create_app(pool)) as client:
+        assert client.post(path,json=payload).status_code==403
+        assert client.post(f"/v1/webhooks/telegram/{uuid4()}",json=payload,headers=headers).status_code==404
+        assert client.post(path,content=b"{",headers=headers).status_code==400
+        assert client.post(path,content=b"x"*(1024*1024+1),headers=headers).status_code==413
+        assert client.post(path,json={"update_id":1,"callback_query":{}},headers=headers).status_code==200
+        assert client.post(path,json={"update_id":2,"message":{"photo":[]}},headers=headers).status_code==200
+        for sender in ({"id":999},{"id":888,"is_bot":True}):
+            bot={"update_id":3,"message":dict(payload["message"],**{"from":sender})}
+            assert client.post(path,json=bot,headers=headers).status_code==200
+        assert counts()==(0,0,0,0)
+        assert client.post(path,json=payload,headers=headers).status_code==200
+        assert counts()==(1,0,0,0)
+        assert client.post(path,json=payload,headers=headers).json()["status"]=="duplicate"
+        conflict=dict(payload,message=dict(payload["message"],text="changed"))
+        assert client.post(path,json=conflict,headers=headers).status_code==409
+        assert counts()==(1,0,0,0)
+        with psycopg.connect(db[0]) as conn:
+            event,stored=conn.execute("SELECT id,payload FROM inbox_event WHERE tenant_id=%s",(t,)).fetchone()
+            assert stored==payload
+        with pytest.raises(ValueError,match="telegram ingress"):
+            materialize(pool,user,t,event,a,uuid4(),"hello")
+        mid=materialize_telegram(pool,user,t,event)
+        assert mid and materialize_telegram(pool,user,t,event) is None
+        assert counts()==(1,1,1,0)
+        second=dict(payload,update_id=124,message=dict(payload["message"],message_id=457))
+        assert client.post(path,json=second,headers=headers).status_code==200
+        with psycopg.connect(db[0]) as conn:
+            event2=conn.execute("SELECT id FROM inbox_event WHERE tenant_id=%s AND event_key='124'",(t,)).fetchone()[0]
+        assert materialize_telegram(pool,user,t,event2)
+        assert counts()==(2,1,2,0)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()==("inbound",str(event),"hello","456","789")
+            assert conn.execute("SELECT external_chat_id FROM conversation WHERE tenant_id=%s",(t,)).fetchone()==("-12345",)
+        with pool.connection() as conn:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute("SELECT * FROM telegram_installation")
