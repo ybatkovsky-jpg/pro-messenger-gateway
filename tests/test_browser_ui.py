@@ -87,3 +87,14 @@ def test_mutation_duplicate_json():
     client=TestClient(create_app(browser_config=(None,None,"https://testserver",b"pepper")),base_url="https://testserver")
     response=client.post("/api/v1/ui/accounts/telegram",content='{"token":"a","token":"b","request_key":"x"}',headers={"Origin":"https://testserver","Content-Type":"application/json","X-CSRF-Token":"x"})
     assert response.status_code==422
+
+
+def test_mutation_forms_escape_and_csrf():
+    account=uuid4()
+    response=page("Каналы",csrf="csrf-test",setup_form=True,request_key=uuid4(),revoke_accounts=[account],revoke_keys={account:uuid4()},reply_dialog=uuid4(),replay_disabled=True)
+    html=response.body.decode()
+    assert 'type="password"' in html
+    assert html.count('name="csrf" value="csrf-test"')==4
+    assert 'name="confirmation" value="revoke" required' in html
+    assert 'name="body" required maxlength="4096"' in html
+    assert "Повторная отправка недоступна" in html
