@@ -29,3 +29,7 @@ Record tenant, actor, account, conversation, run/draft/request IDs, policy versi
 08C: browser/API review UI and real PG/mock regression. No live.
 Tests: cross-tenant/account negatives, role matrix, injection and tool escalation, malformed outputs, PII/secret leakage, opt-out and stale context, approval replay/concurrency, rollback, revoke during run/approval, handoff/resume, budget exhaustion/concurrency, timeout, provider errors, no network and no credentials. Verify no outbox before approval and exactly one after valid approval. Two full PG16 runs plus push/PR CI.
 MSG-09: operational security, load, retention, actual MAX rate saturation and HTTP timing evidence. MSG-07 WhatsApp HOLD/NO-GO pending official eligibility. No live LLM, MAX sandbox, production or deployment authorization.
+
+
+## Owner GO and 08A checkpoint
+Owner approved mock-only implementation and proposed limits. Migration 023 at d4df5f7, fixture update 14b2f44, durable run/mock draft foundation c6b695a6c48f0b57140a8fad71cf075193e069b8. Conservative reservation 9000 tokens per run, UTC daily budget, no refund. Current fixed mock uses one model call, no conversation content or tools, no network. OPEN: scoped read/knowledge tools, audit, global/account kill switches, opt-out/handoff, approval, UI, PG tests and full regression. No live credentials or deployment. Prior baseline 356/356 owner-reported; new code not locally verified.
