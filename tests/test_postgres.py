@@ -2777,3 +2777,41 @@ def test_browser_resolver_catalog_contract(db):
             assert row[0] and any(x.replace(" ","")=="search_path=pg_catalog,public" for x in row[1])
             assert row[2] not in ("gateway_browser_auth","gateway_runtime")
             assert row[3:] == (True,False,False)
+
+
+@pytest.mark.parametrize("role,assigned", [("owner",False),("admin",False),("operator",True),("operator",False),("auditor",False),("service",False)])
+def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from fastapi.testclient import TestClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    actor=uuid4()
+    name="matrix-"+actor.hex
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO app_user(id,active) VALUES (%s,true)",(actor,))
+        conn.execute("INSERT INTO membership(tenant_id,user_id,role,active) VALUES (%s,%s,%s,true)",(t,actor,role))
+        if assigned:conn.execute("INSERT INTO membership_account(tenant_id,user_id,account_id) VALUES (%s,%s,%s)",(t,actor,account))
+        if role=="service":
+            with pytest.raises(ValueError):provision(conn,actor,name,"long-test-password")
+            return
+        provision(conn,actor,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":csrf},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            headers={"Origin":"https://testserver","X-CSRF-Token":client.cookies.get("__Host-gateway_csrf")}
+            def post(path,data):return client.post("/api/v1/ui/"+path,json=data,headers=headers)
+            allowed=role in ("owner","admin") or assigned
+            response=post("dialogs/"+str(conv)+"/messages",{"body":"matrix reply","request_key":str(uuid4())})
+            assert response.status_code==(202 if allowed else 403 if role=="auditor" else 404)
+            assert post("dialogs/"+str(uuid4())+"/messages",{"body":"foreign","request_key":str(uuid4())}).status_code==(403 if role=="auditor" else 404)
+            assert post("queues/outbox/"+str(mid)+"/replay-preview",{}).status_code==(409 if role in ("owner","admin") else 403)
+            assert post("queues/outbox/"+str(mid)+"/replay",{"confirmation":"invalid","request_key":str(uuid4()),"reason_code":"retry"}).status_code==(409 if role in ("owner","admin") else 403)
+            assert post("accounts/telegram",{"token":"invalid","request_key":str(uuid4())}).status_code==(503 if role in ("owner","admin") else 403)
+            assert post("accounts/"+str(account)+"/revoke",{"confirmation":"revoke","request_key":str(uuid4())}).status_code==(200 if role in ("owner","admin") else 403)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM message WHERE tenant_id=%s AND direction='outbound'",(t,)).fetchone()[0]==int(allowed)
