@@ -3047,3 +3047,19 @@ def test_ai_review_http(db,delivery_case):
             assert client.post("/api/v1"+base+str(draft)+"/reject",json=data,headers=headers).status_code==409
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+1
+
+
+def test_browser_perimeter_spoofing(db,delivery_case):
+    from backend.main import create_app
+    from fastapi.testclient import TestClient
+    case,_=delivery_case
+    pool=case[0]
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login",headers={"Host":"evil.invalid","X-Forwarded-Host":"testserver"}).status_code==400
+            assert client.get("/login").status_code==200
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            response=client.post("/session/login",data={"login":"missing","password":"invalid","csrf":csrf},headers={"Origin":"https://evil.invalid","Forwarded":"host=testserver;proto=https","X-Forwarded-Host":"testserver","X-Forwarded-Proto":"https"})
+            assert response.status_code==403
+            assert client.cookies.get("__Host-gateway_csrf")==csrf
