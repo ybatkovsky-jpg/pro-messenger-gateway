@@ -22,15 +22,18 @@ def parse_uninstall(body):
     return {k[5:-1]:v for k,v in fields.items() if k.startswith("auth[")}
 
 def _disable(conn,user,tenant,installation):
-    sub=conn.execute("SELECT handler_url FROM bitrix_subscription WHERE tenant_id=%s AND installation_id=%s FOR UPDATE",(tenant,installation)).fetchone()
+    sub=conn.execute("SELECT handler_url,uninstall_handler_url FROM bitrix_subscription WHERE tenant_id=%s AND installation_id=%s FOR UPDATE",(tenant,installation)).fetchone()
     lines=conn.execute("SELECT connector_id,line_id FROM bitrix_line WHERE tenant_id=%s AND installation_id=%s FOR UPDATE",(tenant,installation)).fetchall()
     tasks=[("unbind",sub[0],0)] if sub else []
+    if sub and sub[1]:tasks.append(("unbind",sub[1],0))
     for connector,line in lines:
         tasks.extend([("deactivate",connector,line),("unregister",connector,0)])
     for kind,target,line in tasks:
         conn.execute("""INSERT INTO bitrix_cleanup(tenant_id,installation_id,id,kind,target,line_id)
             VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",(tenant,installation,uuid4(),kind,target,line))
-    conn.execute("UPDATE bitrix_subscription SET active=false,reservation=NULL WHERE tenant_id=%s AND installation_id=%s",(tenant,installation))
+    if sub and sub[1]:
+        conn.execute("UPDATE bitrix_cleanup SET event_name='ONAPPUNINSTALL' WHERE tenant_id=%s AND installation_id=%s AND kind='unbind' AND target=%s",(tenant,installation,sub[1]))
+    conn.execute("UPDATE bitrix_subscription SET uninstall_active=false,uninstall_reservation=NULL,active=false,reservation=NULL WHERE tenant_id=%s AND installation_id=%s",(tenant,installation))
     conn.execute("UPDATE bitrix_line SET active=false,enabled=false,provisioning_reservation=NULL WHERE tenant_id=%s AND installation_id=%s",(tenant,installation))
     jobs=conn.execute("""SELECT o.message_id,o.status,o.lease_token FROM outbox o JOIN bitrix_reply r ON r.tenant_id=o.tenant_id AND r.message_id=o.message_id
         WHERE r.tenant_id=%s AND r.installation_id=%s AND o.status IN ('pending','processing') FOR UPDATE OF o""",(tenant,installation)).fetchall()
@@ -83,3 +86,33 @@ async def uninstall_endpoint(request:Request):
     except Exception:
         raise HTTPException(403,"event rejected") from None
     return {"status":"ok"}
+
+def subscribe_uninstall(pool,user,service,tenant,installation,ring,client,handler):
+    from urllib.parse import urlsplit
+    from backend.connectors.bitrix_lines import _token
+    url=urlsplit(handler)
+    if url.scheme!="https" or not url.hostname or url.username or url.password or url.query or url.fragment or url.path!="/bitrix/uninstall":
+        raise BitrixError("invalid handler")
+    lease=uuid4()
+    with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
+        if not conn.execute("SELECT 1 FROM bitrix_installation WHERE tenant_id=%s AND id=%s AND status='active' FOR SHARE",(tenant,installation)).fetchone():raise BitrixError("installation unavailable")
+        if not conn.execute("UPDATE bitrix_subscription SET uninstall_handler_url=%s,uninstall_active=false,uninstall_reservation=%s WHERE tenant_id=%s AND installation_id=%s AND uninstall_reservation IS NULL AND (uninstall_handler_url IS NULL OR uninstall_handler_url=%s) RETURNING installation_id",(handler,lease,tenant,installation,handler)).fetchone():raise BitrixError("subscription unavailable")
+    try:
+        token,nonce=_token(pool,service,tenant,installation,ring,client)
+        def present():
+            rows=client.rest("event.get",token,{})
+            if not isinstance(rows,list):raise BitrixError("invalid subscription list")
+            return any(isinstance(x,dict) and x.get("event")=="ONAPPUNINSTALL" and x.get("handler")==handler and str(x.get("offline"))=="0" for x in rows)
+        if not present():
+            try:
+                if client.rest("event.bind",token,{"event":"ONAPPUNINSTALL","handler":handler,"event_type":"online"}) is not True:raise BitrixError("bind failed")
+            except BitrixError:
+                if not present():raise
+            if not present():raise BitrixError("bind unconfirmed")
+        with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
+            if not conn.execute("UPDATE bitrix_subscription s SET uninstall_active=true,uninstall_reservation=NULL FROM bitrix_installation i WHERE s.tenant_id=%s AND s.installation_id=%s AND s.uninstall_reservation=%s AND i.tenant_id=s.tenant_id AND i.id=s.installation_id AND i.status='active' AND i.nonce=%s AND i.refresh_reservation IS NULL RETURNING s.installation_id",(tenant,installation,lease,nonce)).fetchone():raise BitrixError("subscription changed")
+            _append(conn,user,tenant,"account.manage",installation)
+        return True
+    finally:
+        with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
+            conn.execute("UPDATE bitrix_subscription SET uninstall_reservation=NULL WHERE tenant_id=%s AND installation_id=%s AND uninstall_reservation=%s",(tenant,installation,lease))
