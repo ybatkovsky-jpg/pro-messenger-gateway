@@ -30,7 +30,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 2]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 3]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -56,16 +56,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 3
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"003_failure.sql"
+    p=tmp_path/"004_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='003_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='004_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -240,3 +240,72 @@ def test_worker_accepted(db):
         assert claim(pool,t) is None
         assert not work_once(pool,t,sender)
         assert calls==[message]
+
+
+@pytest.fixture(scope="module")
+def identities(db,seeded):
+    a,b,*_=seeded
+    users={role:uuid4() for role in ("owner","admin","operator","auditor","service","disabled","nonmember","inactive")}
+    with psycopg.connect(db[0]) as conn:
+        for role,user in users.items():
+            conn.execute("INSERT INTO app_user VALUES (%s,%s)",(user,role!="inactive"))
+            if role!="nonmember":
+                conn.execute("INSERT INTO membership VALUES (%s,%s,%s,%s)",(a,user,role if role not in ("disabled","inactive") else "operator",role!="disabled"))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(b,users["nonmember"]))
+    return users
+
+@pytest.mark.parametrize("role,allowed",[
+    ("owner",{"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage"}),
+    ("admin",{"tenant.read","conversation.read","message.read","message.send","account.manage"}),
+    ("operator",{"conversation.read","message.read","message.send"}),
+    ("auditor",{"tenant.read","conversation.read","message.read"}),
+    ("service",{"queue.receive","queue.process"}),
+])
+def test_authorization_matrix(db,seeded,identities,role,allowed):
+    from backend.auth import authorized_transaction,AccessDenied
+    a,b,*_=seeded
+    actions={"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","queue.receive","queue.process","unknown"}
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        for action in actions:
+            if action in allowed:
+                with authorized_transaction(pool,identities[role],a,action) as conn:
+                    assert conn.execute("SELECT current_setting('gateway.tenant_id')").fetchone()[0]==str(a)
+                    assert conn.execute("SELECT id FROM tenant").fetchall()==[(a,)]
+            else:
+                with pytest.raises(AccessDenied):
+                    with authorized_transaction(pool,identities[role],a,action):
+                        pytest.fail("unexpected allow")
+        with pytest.raises(AccessDenied):
+            with authorized_transaction(pool,identities[role],b,next(iter(allowed))):
+                pytest.fail("cross tenant")
+        with pool.connection() as conn:
+            assert conn.execute("SELECT * FROM tenant").fetchall()==[]
+            assert conn.execute("SELECT * FROM membership").fetchall()==[]
+            assert conn.execute("SELECT * FROM app_user").fetchall()==[]
+
+@pytest.mark.parametrize("role",["disabled","nonmember","inactive"])
+def test_membership_denied(db,seeded,identities,role):
+    from backend.auth import authorized_transaction,AccessDenied
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        with pytest.raises(AccessDenied):
+            with authorized_transaction(pool,identities[role],seeded[0],"message.read"):
+                pytest.fail("unexpected allow")
+
+def test_identity_rls_and_escalation(db,seeded,identities):
+    from backend.auth import authorized_transaction
+    a,b,*_=seeded
+    user=identities["operator"]
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        with authorized_transaction(pool,user,a,"message.read") as conn:
+            assert conn.execute("SELECT id FROM app_user").fetchall()==[(user,)]
+            assert conn.execute("SELECT tenant_id,user_id,role FROM membership").fetchall()==[(a,user,"operator")]
+            for statement,args in [
+                ("UPDATE membership SET role='owner' WHERE user_id=%s",(user,)),
+                ("DELETE FROM membership WHERE user_id=%s",(user,)),
+                ("INSERT INTO membership VALUES (%s,%s,'owner',true)",(b,user)),
+                ("UPDATE app_user SET active=false WHERE id=%s",(user,)),
+                ("DELETE FROM app_user WHERE id=%s",(user,)),
+                ("INSERT INTO app_user VALUES (%s,true)",(uuid4(),)),
+            ]:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                    conn.execute(statement,args)
