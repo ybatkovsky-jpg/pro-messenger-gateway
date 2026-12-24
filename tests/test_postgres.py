@@ -1936,3 +1936,94 @@ def test_lifecycle_rls(db,reply_case):
             for action in ("DELETE FROM ","TRUNCATE "):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                     conn.execute(action+table)
+
+
+def test_cleanup_concurrent_fence(db,reply_case):
+    import httpx
+    from threading import Event
+    from backend.connectors.bitrix_lifecycle import authorized_disable
+    from backend.connectors.bitrix_cleanup import work_once
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    authorized_disable(pool,owner,t,i)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_cleanup SET status='failed' WHERE tenant_id=%s AND kind!='unbind'",(t,))
+    entered,release=Event(),Event()
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        entered.set()
+        assert release.wait(10)
+        return httpx.Response(200,json={"result":{"count":1}})
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        first=ex.submit(work_once,pool,service,t,i,ring,make(handler))
+        try:
+            assert entered.wait(10)
+            assert not work_once(pool,service,t,i,ring,make(handler))
+            with psycopg.connect(db[0]) as conn:
+                conn.execute("UPDATE bitrix_cleanup SET lease_expires_at=now()-interval '1 second' WHERE tenant_id=%s AND kind='unbind'",(t,))
+            assert not work_once(pool,service,t,i,ring,make(handler))
+        finally:release.set()
+        assert first.result(timeout=10)
+    assert len(calls)==1
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM bitrix_cleanup WHERE kind='unbind'").fetchone()==("uncertain",)
+        assert conn.execute("SELECT status FROM bitrix_installation").fetchone()==("uninstalled",)
+
+def test_uninstall_during_telegram_http(db,reply_case):
+    import httpx
+    from threading import Event
+    from urllib.parse import urlencode
+    from backend.credentials import store
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from backend.connectors.bitrix_lifecycle import uninstall
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    store(pool,owner,t,account,"telegram",ring,b"123:mocktoken")
+    entered,release=Event(),Event()
+    def handler(request):
+        entered.set()
+        assert release.wait(10)
+        return httpx.Response(200,json={"ok":True,"result":{"message_id":42}})
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        first=ex.submit(work_telegram_once,pool,service,t,ring,TelegramClient(httpx.MockTransport(handler)))
+        try:
+            assert entered.wait(10)
+            assert uninstall(pool,service,t,i,ring,client,auth)
+        finally:release.set()
+        assert not first.result(timeout=10)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,provider_message_id FROM outbox").fetchone()==("uncertain",None)
+        assert conn.execute("SELECT count(*) FROM bitrix_receipt").fetchone()[0]==0
+
+def test_receipt_retry_exhaustion(db,reply_case):
+    import httpx
+    from urllib.parse import urlencode
+    from backend.connectors.bitrix_replies import receive_replies,parse_event
+    from backend.connectors.bitrix_receipts import work_once
+    from backend.queue import claim,finish
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    receive_replies(pool,service,t,i,ring,client,url,parse_event(urlencode(fields).encode()))
+    assert finish(pool,service,t,claim(pool,service,t,telegram_only=True),"accepted",provider_message_id="42")
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(503)
+    for _ in range(5):
+        assert work_once(pool,service,t,i,ring,make(handler))
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE bitrix_receipt SET next_attempt_at=now() WHERE tenant_id=%s",(t,))
+    assert not work_once(pool,service,t,i,ring,make(handler))
+    assert len(calls)==5
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,attempts FROM bitrix_receipt").fetchone()==("failed",5)
+    with pool.connection() as conn:
+        assert conn.execute("SELECT * FROM bitrix_receipt").fetchall()==[]
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_receipt").fetchall()==[]
+        assert conn.execute("UPDATE bitrix_receipt SET status='accepted' WHERE tenant_id=%s",(t,)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO bitrix_receipt(tenant_id,message_id) VALUES (%s,%s)",(t,uuid4()))
