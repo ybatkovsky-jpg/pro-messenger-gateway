@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 7]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 8]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 7
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 8
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"008_failure.sql"
+    p=tmp_path/"009_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='008_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='009_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -881,3 +881,56 @@ def test_webhook_tenant_spoof_and_secret_redaction(db,webhook_case,caplog):
     assert materialize_telegram(pool,foreign_user,foreign,event) is None
     assert process_pending_telegram(pool,foreign_user,foreign) is None
     assert process_pending_telegram(pool,user,t)
+
+
+def test_bitrix_install_refresh(db,caplog):
+    import httpx,json,logging
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.connectors.bitrix import BitrixClient,refresh_if_needed,BitrixError
+    from backend.credentials import Keyring
+    t,foreign,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'bitrix'),(%s,'foreign')",(t,foreign))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    outsider=service_identity(db,foreign)
+    domain="example.bitrix24.ru"
+    access,refresh,application,new_access,new_refresh=[secrets.token_urlsafe(32) for _ in range(5)]
+    calls=[]
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("app.info"):
+            if access.encode() not in request.content:
+                return httpx.Response(200,json={"error":"invalid_token"})
+            return httpx.Response(200,json={"result":{"CODE":"app.test"}})
+        return httpx.Response(200,json={"access_token":new_access,"refresh_token":new_refresh,"expires_in":3600,"member_id":"member-test","client_endpoint":"https://"+domain+"/rest/"})
+    client=BitrixClient(domain,"app.test",secrets.token_urlsafe(32),httpx.MockTransport(handler))
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    auth={"domain":domain,"client_endpoint":"https://"+domain+"/rest/","server_endpoint":"https://oauth.bitrix.info/rest/","member_id":"member-test","access_token":access,"refresh_token":refresh,"application_token":application,"expires_in":"3600"}
+    fields={"event":"ONAPPINSTALL","tenant_id":str(foreign),**{"auth["+k+"]":v for k,v in auth.items()}}
+    with ConnectionPool(db[1],min_size=1,max_size=4) as pool,TestClient(create_app(bitrix_config=(pool,owner,t,ring,client))) as web,caplog.at_level(logging.DEBUG):
+        assert web.post("/bitrix/install",data=fields).status_code==200
+        assert web.post("/bitrix/install",data=fields).status_code==200
+        assert web.post("/bitrix/install",data=dict(fields,**{"auth[access_token]":"invalid"})).status_code==403
+        with psycopg.connect(db[0]) as conn:
+            rows=conn.execute("SELECT id,tenant_id,key_version,nonce,ciphertext FROM bitrix_installation WHERE domain=%s",(domain,)).fetchall()
+            assert len(rows)==1 and rows[0][1]==t
+            i=rows[0][0]
+            assert access.encode() not in rows[0][4] and refresh.encode() not in rows[0][4]
+        assert not refresh_if_needed(pool,service,t,i,ring,client)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE bitrix_installation SET expires_at=now()-interval '1 second' WHERE tenant_id=%s AND id=%s",(t,i))
+        assert refresh_if_needed(pool,service,t,i,ring,client)
+        assert not refresh_if_needed(pool,service,t,i,ring,client)
+        assert calls.count("/oauth/token/")==1
+        with pytest.raises(BitrixError):
+            refresh_if_needed(pool,outsider,foreign,i,ring,client)
+        with tenant_transaction(pool,foreign) as conn:
+            assert conn.execute("SELECT * FROM bitrix_installation").fetchall()==[]
+        with psycopg.connect(db[0]) as conn:
+            row=conn.execute("SELECT key_version,nonce,ciphertext FROM bitrix_installation WHERE tenant_id=%s AND id=%s",(t,i)).fetchone()
+            assert json.loads(ring.decrypt(t,i,"bitrix24",*row))=={"access_token":new_access,"refresh_token":new_refresh,"application_token":application}
+    for secret in (access,refresh,application,new_access,new_refresh):
+        assert secret not in caplog.text and secret not in repr(client)
