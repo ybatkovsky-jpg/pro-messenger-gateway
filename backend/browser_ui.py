@@ -62,6 +62,11 @@ async def form(request,keys):
 
 @router.get("/login")
 def login_page(request:Request):
+    if request.cookies.get(COOKIE):
+        try:
+            auth.principal(config(request)[0],request.cookies.get(COOKIE))
+            return secure(RedirectResponse("/ui",303))
+        except auth.AuthError:pass
     pair=auth.anonymous(config(request)[0])
     return cookies(page("Вход",login=True,csrf=pair[1]),pair)
 
@@ -334,9 +339,7 @@ async def mutation_data(request,keys,is_json):
 def mutation_principal(request,csrf):
     pool=config(request)[0]
     if not isinstance(csrf,str) or not csrf:raise auth.AuthError("Недействительный CSRF")
-    with pool.connection() as conn,conn.transaction():
-        auth._session(conn,request.cookies.get(COOKIE),csrf,lock=True)
-    user,tenant,members=auth.principal(pool,request.cookies.get(COOKIE))
+    user,tenant,members=auth.principal(pool,request.cookies.get(COOKIE),csrf)
     if tenant is None:raise AccessDenied("tenant required")
     return user,tenant,members[tenant]
 
