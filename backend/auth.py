@@ -42,7 +42,7 @@ def read_messages(pool,user,tenant,account):
 
 def create_account(pool,user,tenant,account,provider,external_id):
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
-        conn.execute("INSERT INTO channel_account VALUES (%s,%s,%s,%s)",(tenant,account,provider,external_id))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,%s,%s)",(tenant,account,provider,external_id))
         from backend.audit import _append
         _append(conn,user,tenant,"account.manage",account)
 
