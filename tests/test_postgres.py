@@ -2912,3 +2912,36 @@ def test_max_provision_atomic(db):
             load(pool,outsider,t,account,"max",ring)
         with tenant_transaction(pool,foreign) as conn:
             assert conn.execute("SELECT count(*) FROM encrypted_credential WHERE account_id=%s",(account,)).fetchone()==(0,)
+
+
+def test_max_concurrent_claim_finish(db):
+    from backend.queue import claim,finish
+    t,account,chat=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX race')",(t,))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','101')",(t,account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,account,chat))
+        for _ in range(3):
+            mid=uuid4()
+            conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound',%s,'reply')",(t,account,chat,mid,str(mid)))
+            conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(t,mid))
+    service=service_identity(db,t)
+    with ConnectionPool(db[1],min_size=4,max_size=4) as pool:
+        barrier=Barrier(4)
+        def run():
+            barrier.wait(timeout=10)
+            return claim(pool,service,t,max_only=True)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            jobs=[j for j in ex.map(lambda _:run(),range(4)) if j]
+        assert 1<=len(jobs)<=2
+        assert len({j[0] for j in jobs})==len(jobs)
+        barrier=Barrier(2)
+        def complete():
+            barrier.wait(timeout=10)
+            return finish(pool,service,t,jobs[0],"accepted",provider_message_id="mid.race")
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert sorted(ex.map(lambda _:complete(),range(2)))==[False,True]
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM delivery_attempt WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
+            assert conn.execute("SELECT sum(attempts) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(len(jobs),)
