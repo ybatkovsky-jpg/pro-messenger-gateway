@@ -72,6 +72,10 @@ def login(pool,token,csrf,login_name,password,ip,pepper):
             error="Слишком много попыток. Повторите через 15 минут"
             _audit(conn,None,"login","denied")
         else:
+            # Transaction-scoped cluster-wide slots bound simultaneous Argon2 work.
+            if not any(conn.execute("SELECT pg_try_advisory_xact_lock(718202604,%s)",(slot,)).fetchone()[0] for slot in range(4)):
+                raise AuthError("Слишком много попыток. Повторите позже")
+            conn.execute("SELECT pg_advisory_xact_lock(718202605,hashtext(%s))",(name,))
             credential=conn.execute("SELECT user_id,password_hash FROM login_credential WHERE login=%s",(name,)).fetchone()
             try:valid=HASHER.verify(credential[1] if credential else DUMMY,password)
             except VerificationError:valid=False
