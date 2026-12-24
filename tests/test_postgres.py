@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 15]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 17]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 15
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 17
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"016_failure.sql"
+    p=tmp_path/"018_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='016_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='018_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2451,3 +2451,33 @@ def test_crm_permission_matrix(db,delivery_case,role,assigned,active,can_request
     else:
         with pytest.raises(AccessDenied):claim(pool,actor,t,i)
     with pytest.raises(AccessDenied):read_bindings(pool,actor,foreign,account)
+
+
+def test_browser_auth_grants_and_session(db,delivery_case):
+    from backend.browser_auth import anonymous,login,principal,logout,AuthError
+    from backend.provision_browser import provision
+    from psycopg_pool import ConnectionPool
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,"owner-"+owner.hex,"long-test-password")
+        with pytest.raises(ValueError):provision(conn,service,"service-"+service.hex,"long-test-password")
+    with psycopg.connect(db[1]) as conn:
+        for table in ("login_credential","browser_session","login_throttle","auth_audit"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM "+table)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():conn.execute("SELECT * FROM browser_memberships(%s)",(owner,))
+    # Test-only role switch via isolated database administrator.
+    def configure(conn):
+        conn.execute("SET ROLE gateway_browser_auth")
+        conn.commit()
+    with ConnectionPool(db[0],min_size=1,max_size=2,configure=configure) as browser:
+        token,csrf=anonymous(browser)
+        new,newcsrf=login(browser,token,csrf,"owner-"+owner.hex,"long-test-password","127.0.0.1",b"test-pepper")
+        assert new!=token and newcsrf!=csrf
+        with pytest.raises(AuthError):principal(browser,token)
+        assert principal(browser,new)[:2]==(owner,t)
+        with pytest.raises(AuthError):logout(browser,new,csrf)
+        logout(browser,new,newcsrf)
+        with pytest.raises(AuthError):principal(browser,new)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM auth_audit WHERE user_id=%s AND action IN ('login','logout')",(owner,)).fetchone()[0]==2
