@@ -28,6 +28,7 @@ def _new(conn,user=None,tenant=None,created=None):
 
 def anonymous(pool):
     with pool.connection() as conn,conn.transaction():
+        conn.execute("SELECT cleanup_anonymous_sessions()")
         return _new(conn)
 
 def _session(conn,token,csrf=None,lock=False):
