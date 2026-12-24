@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse,RedirectResponse,Response
 from jinja2 import Environment,BaseLoader,select_autoescape
 from starlette.concurrency import run_in_threadpool
 from backend import browser_auth as auth
+from backend.auth import _authorized_transaction,AccessDenied
 
 router=APIRouter()
 COOKIE="__Host-gateway_session"
@@ -102,4 +103,44 @@ def shell(request:Request):
     path=request.url.path
     if path=="/ui/audit" and role not in ("owner","admin","auditor"):return page("Доступ запрещён",403,error="Недостаточно прав")
     links=[x for x in LINKS if x[0]!="/ui/audit" or role in ("owner","admin","auditor")]
-    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=[])
+    rows=[]
+    if tenant is not None and path not in ("/ui","/ui/tenants"):
+        try:rows=read_rows(config(request)[1],user,tenant,role,path)
+        except AccessDenied:return page("Доступ запрещён",403,error="Недостаточно прав")
+    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows)
+
+def read_rows(pool,user,tenant,role,path,dialog=None):
+    if role=="operator":
+        # Membership scope is revalidated by each authorized account transaction.
+        with pool.connection() as conn,conn.transaction():
+            conn.execute("SELECT set_config('gateway.user_id',%s,true)",(str(user),))
+            conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(tenant),))
+            accounts=[r[0] for r in conn.execute("SELECT account_id FROM membership_account WHERE tenant_id=%s AND user_id=%s ORDER BY account_id LIMIT 100",(tenant,user)).fetchall()]
+    else:accounts=[None]
+    rows=[]
+    for account in accounts:
+        action="audit.read" if path=="/ui/audit" else "message.read"
+        with _authorized_transaction(pool,user,tenant,action,account) as conn:
+            queries={
+              "/ui/accounts":"SELECT id,provider,external_id FROM channel_account WHERE tenant_id=%s AND (%s::uuid IS NULL OR id=%s) ORDER BY id LIMIT 50",
+              "/ui/dialogs":"SELECT id,account_id,external_chat_id FROM conversation WHERE tenant_id=%s AND (%s::uuid IS NULL OR account_id=%s) ORDER BY id LIMIT 50",
+              "/ui/queues":"SELECT o.message_id,o.status,o.attempts,o.next_attempt_at FROM outbox o JOIN message m ON m.tenant_id=o.tenant_id AND m.id=o.message_id WHERE o.tenant_id=%s AND (%s::uuid IS NULL OR m.account_id=%s) ORDER BY o.message_id LIMIT 50",
+              "/ui/audit":"SELECT action,result,target_id,created_at FROM audit_event WHERE tenant_id=%s ORDER BY created_at DESC,id LIMIT 50",
+              "detail":"SELECT direction,body,created_at FROM message WHERE tenant_id=%s AND (%s::uuid IS NULL OR account_id=%s) AND conversation_id=%s ORDER BY created_at DESC,id LIMIT 50"}
+            args=(tenant,) if path=="/ui/audit" else (tenant,account,account)
+            if path=="detail":
+                if not conn.execute("SELECT 1 FROM conversation WHERE tenant_id=%s AND (%s::uuid IS NULL OR account_id=%s) AND id=%s",(*args,dialog)).fetchone():continue
+                args=(*args,dialog)
+            rows.extend(conn.execute(queries[path],args).fetchall())
+    return rows[:50]
+
+@router.get("/ui/dialogs/{dialog}")
+def detail(request:Request,dialog:UUID):
+    try:user,tenant,members=auth.principal(config(request)[0],request.cookies.get(COOKIE))
+    except auth.AuthError:return secure(RedirectResponse("/login",303))
+    if tenant is None:return secure(RedirectResponse("/ui/tenants",303))
+    try:rows=read_rows(config(request)[1],user,tenant,members[tenant],"detail",dialog)
+    except AccessDenied:return page("Диалог не найден",404)
+    if not rows:return page("Диалог не найден",404)
+    return page("История сообщений",links=[("/ui/dialogs","Диалоги")],csrf=request.cookies.get(CSRF,""),rows=rows)
+
