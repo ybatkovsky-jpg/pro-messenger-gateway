@@ -14,3 +14,7 @@ Use platform-api2.max.ru, verified TLS including required trusted CA, Authorizat
 - Exact SHA 4704e5e4ac3401b27d2a22bf7afc2696361906d6: owner-reported PostgreSQL 16 355/355 PASS; independently verified push CI 51681421833 and PR CI 51681426920 success.
 - Concurrent claim/finalization test added at 53f9f73af36bf782092e57a0e11b60fb6c359e30; execution pending.
 - Rate reservations limit claims, not actual HTTP start times; account-wide saturation and timing evidence remain OPEN. Final regression twice and review HOLD. Live/sandbox/WA/production/merge HOLD.
+
+
+## Final acceptance
+Owner accepted mock-only scope at 4c0ac660d144e7e71f4827f9bee85e6d664b191c. PostgreSQL 16 twice 356/356 PASS (owner evidence); independently verified push 51682002978 and PR 51682009929 success. PR #20 merged with explicit owner GO at 07a5dd31fb02e95609fd2540f974ac60deef28a6. MSG-09 must verify account-wide 30 rps saturation and actual HTTP-start timing (claim reservations alone are insufficient), concurrent load and operational perimeter. No live MAX validation, no sandbox or production approval. MSG-07 remains HOLD/NO-GO pending official eligibility.
