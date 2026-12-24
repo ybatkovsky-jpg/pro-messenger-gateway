@@ -16,7 +16,7 @@ COOKIE="__Host-gateway_session"
 CSRF="__Host-gateway_csrf"
 ENV=Environment(loader=BaseLoader(),autoescape=select_autoescape(default_for_string=True))
 TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/ui/style.css"></head><body>
-<a href="#main">К содержанию</a><main id="main"><h1>{{ title }}</h1>
+<a href="#main">К содержанию</a><main id="main" tabindex="-1"><h1>{{ title }}</h1>
 {% if error %}<p role="alert">{{ error }}</p>{% endif %}
 {% if login %}<form method="post" action="/session/login"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Логин <input name="login" required maxlength="128" autocomplete="username"></label><label>Пароль <input name="password" type="password" required maxlength="128" autocomplete="current-password"></label><button>Войти</button></form>
 {% else %}<nav aria-label="Разделы">{% for path,label in links %}<a href="{{ path }}">{{ label }}</a>{% endfor %}</nav>
@@ -94,7 +94,7 @@ async def tenant(request:Request):
 
 @router.get("/ui/style.css")
 def style():
-    return secure(Response("body{font:1rem system-ui;color:#172033;background:#fff;margin:2rem}main{max-width:70rem;margin:auto}nav,label{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}a{color:#174a88}button,input,select{font:inherit;padding:.5rem}td{padding:.5rem;overflow-wrap:anywhere}table{width:100%;table-layout:fixed}:focus-visible{outline:3px solid #174a88;outline-offset:3px}",media_type="text/css"))
+    return secure(Response("*{box-sizing:border-box}body{font:1rem system-ui;color:#172033;background:#fff;margin:clamp(.75rem,4vw,2rem)}input,select,button{max-width:100%}a,td{overflow-wrap:anywhere}main{max-width:70rem;margin:auto}nav,label{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}a{color:#174a88}button,input,select{font:inherit;padding:.5rem}td{padding:.5rem;overflow-wrap:anywhere}table{width:100%;table-layout:fixed}:focus-visible{outline:3px solid #174a88;outline-offset:3px}",media_type="text/css"))
 
 @router.get("/ui")
 @router.get("/ui/tenants")
