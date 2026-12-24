@@ -3,11 +3,11 @@ from contextlib import contextmanager
 from uuid import UUID
 
 PERMISSIONS = {
-    "owner": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage"}),
-    "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage"}),
+    "owner": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write"}),
+    "admin": frozenset({"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write"}),
     "operator": frozenset({"conversation.read","message.read","message.send"}),
-    "auditor": frozenset({"tenant.read","conversation.read","message.read"}),
-    "service": frozenset({"queue.receive","queue.process"}),
+    "auditor": frozenset({"tenant.read","conversation.read","message.read","audit.read"}),
+    "service": frozenset({"queue.receive","queue.process","credential.read","audit.write"}),
 }
 
 class AccessDenied(PermissionError):
@@ -43,6 +43,8 @@ def read_messages(pool,user,tenant,account):
 def create_account(pool,user,tenant,account,provider,external_id):
     with _authorized_transaction(pool,user,tenant,"account.manage") as conn:
         conn.execute("INSERT INTO channel_account VALUES (%s,%s,%s,%s)",(tenant,account,provider,external_id))
+        from backend.audit import _append
+        _append(conn,user,tenant,"account.manage",account)
 
 def send_message(pool,user,tenant,account,conversation,body,key):
     from uuid import uuid4
@@ -50,4 +52,6 @@ def send_message(pool,user,tenant,account,conversation,body,key):
         mid=uuid4()
         conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound',%s,%s)",(tenant,account,conversation,mid,key,body))
         conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,mid))
+        from backend.audit import _append
+        _append(conn,user,tenant,"message.send",mid)
         return mid

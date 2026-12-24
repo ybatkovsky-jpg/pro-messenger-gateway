@@ -5,6 +5,7 @@ import random
 from uuid import uuid4
 from psycopg.types.json import Jsonb
 from backend.auth import _authorized_transaction
+from backend.audit import _append
 
 MAX_ATTEMPTS = 5
 
@@ -18,10 +19,12 @@ def receive(pool,user,tenant, account, provider, key, payload):
           VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,provider,event_key) DO NOTHING RETURNING id""",
           (tenant,uuid4(),account,provider,key,Jsonb(payload),digest)).fetchone()
         if row:
+            _append(conn,user,tenant,"queue.receive",row[0])
             return row[0], True
         row = conn.execute("SELECT id,payload_hash FROM inbox_event WHERE tenant_id=%s AND account_id=%s AND provider=%s AND event_key=%s",(tenant,account,provider,key)).fetchone()
         if row[1] != digest:
             raise PayloadConflict(key)
+        _append(conn,user,tenant,"queue.receive",row[0])
         return row[0], False
 
 def materialize(pool,user,tenant, event, account, conversation, body, after_message=lambda: None):
@@ -37,6 +40,7 @@ def materialize(pool,user,tenant, event, account, conversation, body, after_mess
         after_message()
         conn.execute("INSERT INTO outbox(tenant_id,message_id) VALUES (%s,%s)",(tenant,message))
         conn.execute("UPDATE inbox_event SET status='materialized',attempts=attempts+1 WHERE tenant_id=%s AND id=%s",(tenant,event))
+        _append(conn,user,tenant,"queue.process",message)
         return message
 
 def claim(pool,user,tenant, lease_seconds=60):
@@ -49,6 +53,7 @@ def claim(pool,user,tenant, lease_seconds=60):
         for message,token in expired:
             conn.execute("UPDATE delivery_attempt SET status='expired',finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",(tenant,message,token))
             conn.execute("UPDATE outbox SET status='uncertain',lease_token=NULL,lease_expires_at=NULL,last_error='lease expired' WHERE tenant_id=%s AND message_id=%s",(tenant,message))
+            _append(conn,user,tenant,"queue.process",message)
         row = conn.execute("""SELECT message_id,attempts FROM outbox WHERE tenant_id=%s AND status='pending'
           AND next_attempt_at<=clock_timestamp() AND attempts<%s ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,MAX_ATTEMPTS)).fetchone()
         if not row:
@@ -58,6 +63,7 @@ def claim(pool,user,tenant, lease_seconds=60):
         conn.execute("""UPDATE outbox SET status='processing',attempts=attempts+1,lease_token=%s,
           lease_expires_at=clock_timestamp()+%s*interval '1 second' WHERE tenant_id=%s AND message_id=%s""",(token,lease_seconds,tenant,message))
         conn.execute("INSERT INTO delivery_attempt(tenant_id,message_id,lease_token,attempt,status) VALUES (%s,%s,%s,%s,'processing')",(tenant,message,token,attempts+1))
+        _append(conn,user,tenant,"queue.process",message)
         return message,token,attempts+1
 
 def finish(pool,user,tenant,job,outcome,retry_after=0):
@@ -79,6 +85,7 @@ def finish(pool,user,tenant,job,outcome,retry_after=0):
             return False
         conn.execute("UPDATE delivery_attempt SET status=%s,finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",
           ("failed" if status=="failed" else outcome,tenant,message,token))
+        _append(conn,user,tenant,"queue.process",message)
         return True
 
 def work_once(pool,user,tenant,sender):
