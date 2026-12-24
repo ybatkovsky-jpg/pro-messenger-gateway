@@ -19,3 +19,7 @@ One staged draft PR by default; split only with owner agreement. Each stage comm
 ## Implementation checkpoint (not acceptance)
 Product HEAD 8e121f7baec6f8be30eddb0dd52c7effc87b7f4a; draft PR19. Migrations 019/020. Expected 312 tests, not verified; accepted baseline remains 295 on 05A.
 Setup service and tests, terminal revoke transaction, reactive reply service and tests, fail-closed replay, JSON/form routes and Russian forms committed. Replay positive proof/nonce/one-shot not implemented. Full Telegram/Bitrix/CRM fencing not complete. Setup injection wiring, session mutation race review, full real-PG matrix, throttle concurrency, resolver ownership, trusted proxy, browser accessibility and two local PG16 runs remain OPEN. No final acceptance, no live, merge HOLD.
+
+
+## B.6 checkpoint
+Product 939492eb92802fbcd6e84faf508ec599982176e1. Unified CSRF/principal lookup, authenticated GET login preservation, explicit HTTPS trusted host and two boundary tests. Session lock ends before business operation; concurrent logout/switch semantics still require acceptance. Proxy deployment configuration not verified. Full real-PG matrix, throttle concurrency, resolver ownership/grants, browser accessibility, Bitrix/CRM fencing and two local runs remain OPEN. Expected 314 tests, not measured. Draft PR19, merge HOLD.
