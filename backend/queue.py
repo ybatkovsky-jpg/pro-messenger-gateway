@@ -11,24 +11,26 @@ MAX_ATTEMPTS = 5
 class PayloadConflict(ValueError):
     pass
 
-def receive(pool, tenant, provider, key, payload):
+def receive(pool, tenant, account, provider, key, payload):
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     with tenant_transaction(pool, tenant) as conn:
-        row = conn.execute("""INSERT INTO inbox_event(tenant_id,id,provider,event_key,payload,payload_hash)
-          VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,provider,event_key) DO NOTHING RETURNING id""",
-          (tenant,uuid4(),provider,key,Jsonb(payload),digest)).fetchone()
+        row = conn.execute("""INSERT INTO inbox_event(tenant_id,id,account_id,provider,event_key,payload,payload_hash)
+          VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id,account_id,provider,event_key) DO NOTHING RETURNING id""",
+          (tenant,uuid4(),account,provider,key,Jsonb(payload),digest)).fetchone()
         if row:
             return row[0], True
-        row = conn.execute("SELECT id,payload_hash FROM inbox_event WHERE tenant_id=%s AND provider=%s AND event_key=%s",(tenant,provider,key)).fetchone()
+        row = conn.execute("SELECT id,payload_hash FROM inbox_event WHERE tenant_id=%s AND account_id=%s AND provider=%s AND event_key=%s",(tenant,account,provider,key)).fetchone()
         if row[1] != digest:
             raise PayloadConflict(key)
         return row[0], False
 
 def materialize(pool, tenant, event, account, conversation, body, after_message=lambda: None):
     with tenant_transaction(pool,tenant) as conn:
-        row = conn.execute("SELECT status FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
+        row = conn.execute("SELECT status,account_id FROM inbox_event WHERE tenant_id=%s AND id=%s FOR UPDATE",(tenant,event)).fetchone()
         if not row or row[0] != "pending":
             return None
+        if row[1] != account:
+            raise ValueError("event account mismatch")
         message = uuid4()
         conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body)
           VALUES (%s,%s,%s,%s,'inbound',%s,%s)""",(tenant,account,conversation,message,str(event),body))
