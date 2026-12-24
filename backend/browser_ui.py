@@ -403,3 +403,47 @@ async def mutate(request:Request,object_id:str=None,kind:str=None):
     except (SetupConflict,ReplyConflict,ReplayUnavailable):return error(409,"conflict","Операция недоступна или конфликт запроса")
     except (ValueError,SetupError):return error(422,"invalid","Недействительные данные")
     except (DatabaseError,PoolTimeout):return error(503,"unavailable","Сервис недоступен")
+
+
+@router.get("/api/v1/ui/ai/{account_id}/drafts")
+def ai_drafts(request:Request,account_id:str):
+    try:
+        user,tenant,members=auth.principal(config(request)[0],request.cookies.get(COOKIE))
+        if tenant is None:raise AccessDenied()
+        account=UUID(account_id)
+        with _authorized_transaction(config(request)[1],user,tenant,"message.read",account) as conn:
+            rows=conn.execute("""SELECT d.id,d.version,d.body,d.body_hash,r.conversation_id,v.decision
+                FROM ai_draft d JOIN ai_run r ON r.tenant_id=d.tenant_id AND r.id=d.run_id
+                LEFT JOIN ai_review v ON v.tenant_id=d.tenant_id AND v.draft_id=d.id
+                WHERE d.tenant_id=%s AND r.account_id=%s ORDER BY d.created_at DESC,d.id LIMIT 100""",(tenant,account)).fetchall()
+        return api_response({"items":[dict(zip(("id","version","body","body_hash","conversation_id","decision"),row)) for row in rows]})
+    except auth.AuthError:return api_response(status=401,code="unauthenticated",message="Требуется вход")
+    except AccessDenied:return api_response(status=403,code="forbidden",message="Недостаточно прав")
+    except ValueError:return api_response(status=422,code="invalid",message="Недействительные данные")
+    except (DatabaseError,PoolTimeout):return api_response(status=503,code="unavailable",message="Сервис недоступен")
+
+@router.post("/api/v1/ui/ai/{account_id}/{object_id}/{operation}")
+async def ai_mutate(request:Request,account_id:str,object_id:str,operation:str):
+    from backend.ai_review import review,edit_draft,set_control
+    from backend.ai_agent import AgentDenied
+    keys={"approve":("body_hash","request_key"),"reject":("body_hash","request_key"),"edit":("body",),"handoff":("enabled",),"opt-out":("enabled",)}
+    if operation not in keys:return api_response(status=404,code="not_found",message="Операция не найдена")
+    try:
+        data,csrf=await mutation_data(request,keys[operation],True)
+        user,tenant,role=await run_in_threadpool(mutation_principal,request,csrf)
+        if role not in ("owner","admin","operator"):raise AccessDenied()
+        pool=config(request)[1]
+        account,obj=UUID(account_id),UUID(object_id)
+        if operation in ("approve","reject"):
+            mid,created=await run_in_threadpool(review,pool,user,tenant,account,obj,data["body_hash"],UUID(data["request_key"]),"approved" if operation=="approve" else "rejected")
+            return api_response({"message_id":mid,"created":created})
+        if operation=="edit":
+            draft,digest=await run_in_threadpool(edit_draft,pool,user,tenant,account,obj,data["body"])
+            return api_response({"id":draft,"body_hash":digest},status=201)
+        if data["enabled"] not in ("true","false"):raise ValueError()
+        await run_in_threadpool(set_control,pool,user,tenant,account,obj,**{("handoff" if operation=="handoff" else "opt_out"):data["enabled"]=="true"})
+        return api_response({"updated":True})
+    except (auth.AuthError,AccessDenied):return api_response(status=403,code="forbidden",message="Недостаточно прав")
+    except AgentDenied:return api_response(status=409,code="conflict",message="Операция недоступна")
+    except ValueError:return api_response(status=422,code="invalid",message="Недействительные данные")
+    except (DatabaseError,PoolTimeout):return api_response(status=503,code="unavailable",message="Сервис недоступен")
