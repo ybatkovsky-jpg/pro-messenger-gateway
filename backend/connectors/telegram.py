@@ -38,7 +38,7 @@ class TelegramClient:
                     if type(delay)!=int or not 0<=delay<=86400:
                         return Result("uncertain")
                 except Exception:
-                    delay=0
+                    return Result("uncertain")
                 return Result("retry",delay)
             if 500<=status<=599:
                 return Result("retry")
