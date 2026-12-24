@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 17]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 18]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 17
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 18
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"018_failure.sql"
+    p=tmp_path/"019_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='018_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='019_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2568,3 +2568,16 @@ def test_audit_chronological_equal_timestamp(db,delivery_case):
         assert len(seen)<=len(expected)
         with pytest.raises(ValueError):list_page(SimpleNamespace(app=app,query_params=QueryParams({"cursor":cursor})),owner,foreign,"owner","/ui/audit")
     assert seen==expected
+
+
+def test_anonymous_cleanup(db):
+    from backend.browser_auth import anonymous,digest
+    with browser_login_pool(db) as browser:
+        old,_=anonymous(browser)
+        fresh,_=anonymous(browser)
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE browser_session SET last_seen_at=clock_timestamp()-interval '31 minutes' WHERE verifier=%s",(digest(old),))
+        anonymous(browser)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(old),)).fetchone()[0]==0
+            assert conn.execute("SELECT count(*) FROM browser_session WHERE verifier=%s",(digest(fresh),)).fetchone()[0]==1
