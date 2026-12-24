@@ -67,7 +67,7 @@ def work_telegram_once(pool,user,tenant,keyring,client):
                 JOIN conversation c ON c.tenant_id=m.tenant_id AND c.account_id=m.account_id AND c.id=m.conversation_id
                 JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id
                 WHERE o.tenant_id=%s AND o.message_id=%s AND o.lease_token=%s AND o.status='processing'
-                AND o.lease_expires_at>clock_timestamp() AND m.direction='outbound' AND a.provider='telegram'""",(tenant,mid,lease)).fetchone()
+                AND o.lease_expires_at>clock_timestamp() AND m.direction='outbound' AND a.provider='telegram' AND a.active""",(tenant,mid,lease)).fetchone()
         if not row:
             return False
         account,conversation,body,scope,chat=row
@@ -75,6 +75,7 @@ def work_telegram_once(pool,user,tenant,keyring,client):
         with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
             if not conn.execute("SELECT 1 FROM outbox WHERE tenant_id=%s AND message_id=%s AND lease_token=%s AND status='processing' AND lease_expires_at>clock_timestamp()",(tenant,mid,lease)).fetchone():
                 return False
+            if not conn.execute("SELECT 1 FROM channel_account WHERE tenant_id=%s AND id=%s AND active FOR SHARE",(tenant,account)).fetchone():return False
             if scope is not None:
                 _require_for_conversation(conn,tenant,account,conversation,scope)
         result=client.send_message(token,chat,body)
