@@ -2815,3 +2815,63 @@ def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
             assert post("accounts/"+str(account)+"/revoke",{"confirmation":"revoke","request_key":str(uuid4())}).status_code==(200 if role in ("owner","admin") else 403)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT count(*) FROM message WHERE tenant_id=%s AND direction='outbound'",(t,)).fetchone()[0]==int(allowed)
+
+
+def test_max_roundtrip(db):
+    import hashlib
+    import httpx
+    from backend.credentials import Keyring,store
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_ingress import ingest,materialize_max
+    from backend.connectors.max_worker import work_max_once
+    from backend.auth import reactive_reply
+    from backend.queue import claim
+    from backend.account_lifecycle import revoke_account
+    from fastapi import HTTPException
+    t,account,owner,opaque=[uuid4() for _ in range(4)]
+    secret=secrets.token_urlsafe(32)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX test')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','99')",(t,account))
+    service=service_identity(db,t)
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO max_installation(opaque_id,tenant_id,account_id,service_user_id,secret_hash,bot_id) VALUES (%s,%s,%s,%s,%s,99)",(opaque,t,account,service,hashlib.sha256(secret.encode()).digest()))
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    payload={"update_type":"message_created","message":{"body":{"mid":"mid.in","text":"hello"},"sender":{"user_id":12,"is_bot":False},"recipient":{"chat_id":34},"timestamp":1700000000000}}
+    with ConnectionPool(db[1],min_size=2,max_size=4) as pool:
+        store(pool,owner,t,account,"max",ring,b"test-token")
+        barrier=Barrier(2)
+        def receive():
+            barrier.wait(timeout=10)
+            return ingest(pool,opaque,secret,payload)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures=[ex.submit(receive) for _ in range(2)]
+            assert sorted(f.result(timeout=20) for f in futures)==["accepted","duplicate"]
+        with tenant_transaction(pool,t) as conn:
+            event=conn.execute("SELECT id FROM inbox_event WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()[0]
+        mid=materialize_max(pool,service,t,event)
+        assert mid and materialize_max(pool,service,t,event) is None
+        with tenant_transaction(pool,t) as conn:
+            conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+            assert conn.execute("SELECT count(*) FROM bitrix_delivery WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+        reply,created=reactive_reply(pool,owner,t,account,conv,"reply",uuid4())
+        assert created and claim(pool,service,t) is None and claim(pool,service,t,telegram_only=True) is None
+        calls=[]
+        def handler(req):
+            calls.append(req.url.host)
+            return httpx.Response(200,json={"message":{"body":{"mid":"mid.out"}}})
+        client=MaxClient(httpx.MockTransport(handler))
+        assert work_max_once(pool,service,t,ring,client)
+        assert not work_max_once(pool,service,t,ring,client)
+        assert calls==["platform-api2.max.ru"]
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT status,provider_message_id FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("accepted","mid.out")
+        payload["message"]["body"]["text"]="changed"
+        assert ingest(pool,opaque,secret,payload)=="conflict"
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM max_conflict WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+        assert revoke_account(pool,owner,t,account,uuid4())
+        with pytest.raises(HTTPException) as exc:ingest(pool,opaque,secret,payload)
+        assert exc.value.status_code==404
