@@ -54,6 +54,7 @@ def mock_draft(pool,user,tenant,account,run,provider):
         from backend.ai_boundary import validate_output
         output=validate_output(provider.draft())
         if output['action']=='handoff':
+            conn.execute("UPDATE ai_conversation_control SET handed_off=true WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s",(tenant,account,row[0]))
             conn.execute("UPDATE ai_run SET status='handed_off' WHERE tenant_id=%s AND id=%s",(tenant,run))
             return None
         body=output['body']
