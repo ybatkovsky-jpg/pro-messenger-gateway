@@ -7,12 +7,13 @@ from backend.connectors.bitrix_replies import router as reply_router
 
 from backend.connectors.bitrix_lifecycle import router as lifecycle_router
 
-def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None,bitrix_uninstall_config=None,browser_config=None):
+def create_app(webhook_pool=None,bitrix_config=None,bitrix_reply_config=None,bitrix_uninstall_config=None,browser_config=None,telegram_setup_config=None):
     app=FastAPI(title="PRO Messenger Gateway",version="0.1.0")
     if browser_config is not None:
         from backend.browser_ui import router as browser_router
         app.state.browser_config=browser_config
         app.include_router(browser_router)
+    app.state.telegram_setup_config=telegram_setup_config
     app.state.webhook_pool=webhook_pool
     app.include_router(router)
     app.state.bitrix_config=bitrix_config
