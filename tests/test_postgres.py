@@ -2680,3 +2680,39 @@ def test_replay_fails_closed(db,delivery_case):
         confirm(pool,owner,t,mid,"session","nonce",uuid4(),"retry")
     with pytest.raises(AccessDenied):
         preview(pool,service,t,mid,"session")
+
+
+def test_revoke_bitrix_delivery_and_reply(db,reply_case):
+    from backend.account_lifecycle import revoke_account
+    from backend.connectors.bitrix_delivery import claim
+    from fastapi.testclient import TestClient
+    case,url,client,fields,app=reply_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    job=claim(pool,service,t,i)
+    assert job is not None
+    assert revoke_account(pool,owner,t,account,uuid4())
+    assert claim(pool,service,t,i) is None
+    with TestClient(app) as tc:
+        assert tc.post("/bitrix/handler",data=fields).status_code==403
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,lease_token FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,job[0])).fetchone()==("uncertain",None)
+        assert conn.execute("SELECT count(*) FROM bitrix_reply WHERE tenant_id=%s",(t,)).fetchone()[0]==0
+
+def test_revoke_crm_pending(db,delivery_case):
+    from backend.account_lifecycle import revoke_account
+    from backend.crm_binding import request_binding
+    from backend.crm_sync import work_once
+    from backend.connectors.crm import CRMClient
+    import httpx
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type='private' WHERE tenant_id=%s AND id=%s",(t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    op,_=request_binding(pool,owner,t,i,account,conv,uuid4(),contact_fields={"name":"Actual"},entity_fields={"title":"Project"})
+    assert revoke_account(pool,owner,t,account,uuid4())
+    client=CRMClient(auth["domain"],auth["access_token"],["crm"],httpx.MockTransport(lambda req:pytest.fail("revoked CRM HTTP")))
+    assert not work_once(pool,service,t,i,client)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,lease_token FROM crm_operation WHERE tenant_id=%s AND id=%s",(t,op)).fetchone()==("failed",None)
