@@ -31,6 +31,6 @@ CREATE TABLE membership_account (
 ALTER TABLE membership_account ENABLE ROW LEVEL SECURITY;
 ALTER TABLE membership_account FORCE ROW LEVEL SECURITY;
 CREATE POLICY self_assignment ON membership_account FOR SELECT TO gateway_runtime
- USING (user_id=NULLIF(current_setting('gateway.user_id',true),'')::uuid);
+ USING (user_id=NULLIF(current_setting('gateway.user_id',true),'')::uuid AND tenant_id=NULLIF(current_setting('gateway.tenant_id',true),'')::uuid);
 GRANT SELECT ON membership_account TO gateway_runtime;
 REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON membership_account FROM gateway_runtime;
