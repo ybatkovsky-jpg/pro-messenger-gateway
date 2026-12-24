@@ -2667,3 +2667,16 @@ def test_reactive_reply_idempotency(db,delivery_case):
     revoke_account(pool,owner,t,account,uuid4())
     with pytest.raises(AccessDenied):
         reactive_reply(pool,owner,t,account,conversation,"reply",uuid4())
+
+
+def test_replay_fails_closed(db,delivery_case):
+    from backend.replay import preview,confirm,ReplayUnavailable
+    from backend.auth import AccessDenied
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,*_=case
+    with pytest.raises(ReplayUnavailable):
+        preview(pool,owner,t,mid,"session")
+    with pytest.raises(ReplayUnavailable):
+        confirm(pool,owner,t,mid,"session","nonce",uuid4(),"retry")
+    with pytest.raises(AccessDenied):
+        preview(pool,service,t,mid,"session")
