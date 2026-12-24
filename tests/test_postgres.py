@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 13]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 14]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 13
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 14
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"014_failure.sql"
+    p=tmp_path/"015_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='014_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='015_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2082,7 +2082,7 @@ def test_lifecycle_upgrade_011_to_013(tmp_path):
                 conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'outbound','upgrade','preserve')",(t,a,c,m))
                 conn.execute("INSERT INTO outbox(tenant_id,message_id,status,provider_message_id) VALUES (%s,%s,'accepted','42')",(t,m))
                 conn.execute("INSERT INTO bitrix_reply VALUES (%s,%s,1,2,%s,%s)",(t,i,"a"*64,m))
-            for p in paths[11:]:shutil.copyfile(p,tmp_path/p.name)
+            for p in paths[11:13]:shutil.copyfile(p,tmp_path/p.name)
             assert migrate(dsn,tmp_path)==2
             assert migrate(dsn,tmp_path)==0
             with psycopg.connect(dsn) as conn:
@@ -2159,3 +2159,43 @@ def test_receipt_populated_full_rls(db,reply_case):
             conn.execute("INSERT INTO bitrix_receipt(tenant_id,message_id) VALUES (%s,%s)",(t,mid))
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT message_id,status FROM bitrix_receipt").fetchall()==[(mid,"pending")]
+
+
+@pytest.mark.parametrize("kind",["private","null","group","cross","conflict","rollback"])
+def test_crm_binding_request(db,delivery_case,kind,monkeypatch):
+    from backend import crm_binding as crm
+    from backend.auth import AccessDenied
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("UPDATE conversation SET telegram_chat_type=%s WHERE tenant_id=%s AND id=%s",(None if kind=="null" else "group" if kind=="group" else "private",t,conv))
+        conn.execute("UPDATE message SET inbound_sender_id='123' WHERE tenant_id=%s AND id=%s",(t,mid))
+    key=uuid4()
+    def request(entity="deal"):
+        return crm.request_binding(pool,owner,foreign if kind=="cross" else t,i,account,conv,key,entity_type=entity)
+    if kind=="rollback":
+        def fail(*a,**kw):raise RuntimeError("audit failure")
+        monkeypatch.setattr(crm,"_append",fail)
+        with pytest.raises(RuntimeError):request()
+    elif kind in ("null","group","cross"):
+        with pytest.raises(AccessDenied):request()
+    else:
+        first=request()
+        assert request()==first
+        if kind=="conflict":
+            with pytest.raises(crm.BindingConflict):request("lead")
+        assert len(crm.read_bindings(pool,owner,t,account))==1
+    with tenant_transaction(pool,t) as conn:
+        for table in ("crm_identity","crm_binding","crm_operation"):
+            assert conn.execute("SELECT count(*) FROM "+table).fetchone()[0]==(1 if kind in ("private","conflict") else 0)
+    with tenant_transaction(pool,foreign) as conn:
+        for table in ("crm_identity","crm_binding","crm_operation"):
+            assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+            assert conn.execute("UPDATE "+table+" SET id=id WHERE tenant_id=%s",(t,)).rowcount==0
+    with pool.connection() as conn:
+        for table in ("crm_identity","crm_binding","crm_operation"):
+            assert conn.execute("SELECT * FROM "+table).fetchall()==[]
+            for action in ("DELETE FROM ","TRUNCATE "):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                    conn.execute(action+table)
