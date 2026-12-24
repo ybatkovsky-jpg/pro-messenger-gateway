@@ -2945,3 +2945,35 @@ def test_max_concurrent_claim_finish(db):
             assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
             assert conn.execute("SELECT count(*) FROM delivery_attempt WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(1,)
             assert conn.execute("SELECT sum(attempts) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(len(jobs),)
+
+
+def test_ai_budget_draft_only(db):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'AI test')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','123')",(t,account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,account,chat))
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
+        key=uuid4()
+        run,created=start_run(pool,owner,t,account,chat,key)
+        assert created
+        assert start_run(pool,owner,t,account,chat,key)==(run,False)
+        with pytest.raises(AgentDenied):start_run(pool,owner,t,account,chat,uuid4())
+        for _ in range(6):
+            assert read_tool(pool,owner,t,account,run,"current_conversation",{})=={"message_count":0}
+        with pytest.raises(AgentDenied):read_tool(pool,owner,t,account,run,"current_conversation",{})
+        assert mock_draft(pool,owner,t,account,run,MockProvider())
+        with pytest.raises(AgentDenied):mock_draft(pool,owner,t,account,run,MockProvider())
+        for _ in range(10):
+            rid,_=start_run(pool,owner,t,account,chat,uuid4())
+            mock_draft(pool,owner,t,account,rid,MockProvider())
+        with pytest.raises(AgentDenied):start_run(pool,owner,t,account,chat,uuid4())
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT reserved_tokens FROM ai_daily_budget WHERE tenant_id=%s",(t,)).fetchone()==(99000,)
+            assert conn.execute("SELECT count(*) FROM ai_draft WHERE tenant_id=%s",(t,)).fetchone()==(11,)
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(0,)
