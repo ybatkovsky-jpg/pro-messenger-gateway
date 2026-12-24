@@ -48,7 +48,7 @@ BEGIN
   EXECUTE format('CREATE POLICY tenant_scope ON %I TO gateway_runtime USING (tenant_id=NULLIF(current_setting(''gateway.tenant_id'',true),'''')::uuid) WITH CHECK (tenant_id=NULLIF(current_setting(''gateway.tenant_id'',true),'''')::uuid)',t);
  END LOOP;
 END $$;
-GRANT SELECT ON ai_policy TO gateway_runtime;
+GRANT SELECT,UPDATE ON ai_policy TO gateway_runtime;
 GRANT SELECT,INSERT,UPDATE ON ai_daily_budget,ai_run TO gateway_runtime;
 GRANT SELECT,INSERT ON ai_draft TO gateway_runtime;
 REVOKE UPDATE,DELETE,TRUNCATE ON ai_draft FROM gateway_runtime;
