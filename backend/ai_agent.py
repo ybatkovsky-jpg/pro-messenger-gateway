@@ -31,7 +31,7 @@ def start_run(pool,user,tenant,account,conversation,request_key):
 class MockProvider:
     """Fixed local response; no input data leaves the process."""
     def draft(self):
-        return "Спасибо за обращение. Специалист уточнит детали."
+        return {"action":"draft","body":"Спасибо за обращение. Специалист уточнит детали."}
 
 def mock_draft(pool,user,tenant,account,run,provider):
     if type(provider) is not MockProvider:raise AgentDenied("mock provider required")
@@ -43,7 +43,12 @@ def mock_draft(pool,user,tenant,account,run,provider):
         if not row:raise AgentDenied("run unavailable")
         changed=conn.execute("UPDATE ai_run SET model_calls=1,status='drafted' WHERE tenant_id=%s AND id=%s AND status='running' AND model_calls=0 AND deadline>clock_timestamp() RETURNING id",(tenant,run)).fetchone()
         if not changed:raise AgentDenied("run unavailable")
-        body=provider.draft()
+        from backend.ai_boundary import validate_output
+        output=validate_output(provider.draft())
+        if output['action']=='handoff':
+            conn.execute("UPDATE ai_run SET status='handed_off' WHERE tenant_id=%s AND id=%s",(tenant,run))
+            return None
+        body=output['body']
         draft=uuid4()
         conn.execute("INSERT INTO ai_draft(tenant_id,id,run_id,version,body,body_hash) VALUES (%s,%s,%s,1,%s,%s)",(tenant,draft,run,body,hashlib.sha256(body.encode()).hexdigest()))
         return draft
