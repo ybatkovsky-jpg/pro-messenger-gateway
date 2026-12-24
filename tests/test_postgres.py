@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 23]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 24]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 23
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 24
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"024_failure.sql"
+    p=tmp_path/"025_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='024_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='025_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2977,3 +2977,15 @@ def test_ai_budget_draft_only(db):
             assert conn.execute("SELECT reserved_tokens FROM ai_daily_budget WHERE tenant_id=%s",(t,)).fetchone()==(99000,)
             assert conn.execute("SELECT count(*) FROM ai_draft WHERE tenant_id=%s",(t,)).fetchone()==(11,)
             assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+
+        from backend.ai_review import review
+        with tenant_transaction(pool,t) as conn:
+            draft,digest=conn.execute("SELECT id,body_hash FROM ai_draft WHERE tenant_id=%s LIMIT 1",(t,)).fetchone()
+        approval=uuid4()
+        with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,"0"*64,approval,"approved")
+        mid,created=review(pool,owner,t,account,draft,digest,approval,"approved")
+        assert created and mid
+        assert review(pool,owner,t,account,draft,digest,approval,"approved")== (mid,False)
+        with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,approval,"rejected")
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==(1,)
