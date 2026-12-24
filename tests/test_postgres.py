@@ -274,16 +274,16 @@ def identities(db,seeded):
     return users
 
 @pytest.mark.parametrize("role,allowed",[
-    ("owner",{"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage"}),
-    ("admin",{"tenant.read","conversation.read","message.read","message.send","account.manage"}),
+    ("owner",{"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","credential.manage","audit.read","audit.write"}),
+    ("admin",{"tenant.read","conversation.read","message.read","message.send","account.manage","credential.manage","audit.read","audit.write"}),
     ("operator",{"conversation.read","message.read","message.send"}),
-    ("auditor",{"tenant.read","conversation.read","message.read"}),
-    ("service",{"queue.receive","queue.process"}),
+    ("auditor",{"tenant.read","conversation.read","message.read","audit.read"}),
+    ("service",{"queue.receive","queue.process","credential.read","audit.write"}),
 ])
 def test_authorization_matrix(db,seeded,identities,role,allowed):
     from backend.auth import _authorized_transaction,AccessDenied
     a,b,*_=seeded
-    actions={"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","queue.receive","queue.process","unknown"}
+    actions={"tenant.read","conversation.read","message.read","message.send","account.manage","membership.manage","queue.receive","queue.process","credential.manage","credential.read","audit.read","audit.write","unknown"}
     with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
         for action in actions:
             if action in allowed:
@@ -411,7 +411,7 @@ def test_credentials_and_audit(db,seeded,identities):
         assert load(pool,service,a,account,"telegram",Keyring({2:key2},2))==secret
         event=record(pool,service,a,"credential.read",account,"success",uuid4())
         for role in ("owner","admin","auditor"):
-            assert read(pool,identities[role],a)[0][0]==event
+            assert event in {row[0] for row in read(pool,identities[role],a)}
         for role in ("operator","service"):
             with pytest.raises(AccessDenied):
                 read(pool,identities[role],a)
@@ -428,8 +428,54 @@ def test_credentials_and_audit(db,seeded,identities):
     with psycopg.connect(db[1]) as conn:
         conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(a),))
         conn.execute("SELECT set_config('gateway.user_id',%s,true)",(str(service),))
-        assert conn.execute("SELECT id FROM audit_event").fetchall()==[(event,)]
+        assert (event,) in conn.execute("SELECT id FROM audit_event").fetchall()
         conn.execute("INSERT INTO audit_event(tenant_id,id,actor_id,action,target_id,result,request_id) VALUES (%s,%s,%s,'queue.process',%s,'success',%s)",(a,uuid4(),service,account,uuid4()))
         for statement in ("UPDATE audit_event SET result='failed'","DELETE FROM audit_event","TRUNCATE audit_event"):
             with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                 conn.execute(statement)
+
+
+def test_new_table_rls(db,seeded,identities):
+    a,b,account,chat,msg=seeded
+    actor=identities["service"]
+    other=identities["nonmember"]
+    with psycopg.connect(db[0]) as admin:
+        admin.execute("INSERT INTO encrypted_credential VALUES (%s,%s,'telegram',1,%s,%s)",(b,account,secrets.token_bytes(12),secrets.token_bytes(32)))
+        admin.execute("INSERT INTO audit_event(tenant_id,id,actor_id,action,target_id,result,request_id) VALUES (%s,%s,%s,'queue.process',%s,'success',%s)",(b,uuid4(),other,account,uuid4()))
+    with psycopg.connect(db[1]) as conn:
+        for table in ("encrypted_credential","audit_event"):
+            assert conn.execute(f"SELECT * FROM {table}").fetchall()==[]
+        conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(a),))
+        conn.execute("SELECT set_config('gateway.user_id',%s,true)",(str(actor),))
+        for table in ("encrypted_credential","audit_event"):
+            assert conn.execute(f"SELECT * FROM {table} WHERE tenant_id=%s",(b,)).fetchall()==[]
+        assert conn.execute("UPDATE encrypted_credential SET key_version=2 WHERE tenant_id=%s",(b,)).rowcount==0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+            conn.execute("INSERT INTO encrypted_credential VALUES (%s,%s,'telegram',1,%s,%s)",(b,account,secrets.token_bytes(12),secrets.token_bytes(32)))
+        for tenant,user in ((b,actor),(a,identities["owner"])):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
+                conn.execute("INSERT INTO audit_event(tenant_id,id,actor_id,action,target_id,result,request_id) VALUES (%s,%s,%s,'queue.process',%s,'success',%s)",(tenant,uuid4(),user,account,uuid4()))
+
+def test_audit_business_atomicity(db,seeded,identities,monkeypatch):
+    from backend.auth import create_account,send_message
+    from backend.audit import read
+    from backend.queue import receive,materialize
+    import backend.audit
+    a,b,account,chat,msg=seeded
+    owner,service=identities["owner"],identities["service"]
+    with ConnectionPool(db[1],min_size=1,max_size=1) as pool:
+        new=uuid4()
+        create_account(pool,owner,a,new,"telegram","audit-account")
+        mid=send_message(pool,owner,a,account,chat,"private body","audit-message")
+        event,_=receive(pool,service,a,account,"telegram","audit-event",{})
+        processed=materialize(pool,service,a,event,account,chat,"private body")
+        pairs={(row[2],row[3]) for row in read(pool,owner,a)}
+        assert {("account.manage",new),("message.send",mid),("queue.receive",event),("queue.process",processed)} <= pairs
+        def fail(*args,**kwargs):
+            raise RuntimeError("audit unavailable")
+        monkeypatch.setattr(backend.audit,"_append",fail)
+        denied=uuid4()
+        with pytest.raises(RuntimeError,match="audit unavailable"):
+            create_account(pool,owner,a,denied,"telegram","rollback-account")
+        with psycopg.connect(db[0]) as admin:
+            assert admin.execute("SELECT id FROM channel_account WHERE tenant_id=%s AND id=%s",(a,denied)).fetchone() is None
