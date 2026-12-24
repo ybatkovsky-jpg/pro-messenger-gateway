@@ -1,5 +1,6 @@
 from urllib.parse import parse_qsl,urlencode
 import hashlib,hmac
+from datetime import datetime
 from psycopg import Error as DatabaseError
 from psycopg_pool import PoolTimeout
 from uuid import UUID,uuid4
@@ -20,7 +21,7 @@ TEMPLATE=ENV.from_string("""<!doctype html><html lang="ru"><head><meta charset="
 {% if login %}<form method="post" action="/session/login"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Логин <input name="login" required maxlength="128" autocomplete="username"></label><label>Пароль <input name="password" type="password" required maxlength="128" autocomplete="current-password"></label><button>Войти</button></form>
 {% else %}<nav aria-label="Разделы">{% for path,label in links %}<a href="{{ path }}">{{ label }}</a>{% endfor %}</nav>
 {% if tenants %}<form method="post" action="/session/tenant"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Организация <select name="tenant_id">{% for tenant in tenants %}<option value="{{ tenant }}">{{ tenant }}</option>{% endfor %}</select></label><button>Выбрать</button></form>{% endif %}
-{% if rows %}<table><caption>{{ title }}</caption><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody></table>{% else %}<p>Нет данных для отображения.</p>{% endif %}
+{% if queue_kinds %}<nav aria-label="Типы очередей">{% for kind in queue_kinds %}<a href="/ui/queues?kind={{ kind }}">{{ kind }}</a>{% endfor %}</nav>{% endif %}{% if rows %}<table><caption>{{ title }}</caption><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody></table>{% else %}<p>Нет данных для отображения.</p>{% endif %}
 {% if next_url %}<p><a href="{{ next_url }}">Следующая страница</a></p>{% endif %}<form method="post" action="/session/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Выйти</button></form>{% endif %}
 </main></body></html>""")
 LINKS=[("/ui","Обзор"),("/ui/tenants","Организации"),("/ui/accounts","Каналы Telegram"),("/ui/dialogs","Диалоги"),("/ui/queues","Очереди и доставка"),("/ui/audit","Журнал аудита")]
@@ -114,11 +115,11 @@ def shell(request:Request):
         try:
             items,next_cursor=list_page(request,user,tenant,role,path)
             rows=[list(item.values()) for item in items]
-            if next_cursor:next_url=path+"?"+urlencode({"cursor":next_cursor,"limit":request.query_params.get("limit","50")})
+            if next_cursor:next_url=path+"?"+urlencode({**dict(request.query_params),"cursor":next_cursor})
         except ValueError:return page("Ошибка запроса",422,error="Недействительный курсор или лимит")
         except (DatabaseError,PoolTimeout):return page("Сервис недоступен",503,error="Повторите позже")
         except AccessDenied:return page("Доступ запрещён",403,error="Недостаточно прав")
-    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows,next_url=next_url)
+    return page(dict(LINKS)[path],links=links,csrf=request.cookies.get(CSRF,""),tenants=list(members) if path=="/ui/tenants" or tenant is None else [],rows=rows,next_url=next_url,queue_kinds=[k for k in QUEUE_SOURCES if k!="cleanup" or role!="operator"] if path=="/ui/queues" else [])
 
 def read_rows(pool,user,tenant,role,path,dialog=None):
     if role=="operator":
@@ -196,6 +197,7 @@ def decode_cursor(raw,pepper,user,tenant,role,path):
 def list_page(request,user,tenant,role,path):
     if role not in ("owner","admin","operator","auditor") or (path=="/ui/audit" and role=="operator"):raise AccessDenied()
     params=request.query_params
+    if path in ("/ui/audit","/ui/queues"):return chronological_page(request,user,tenant,role,path)
     if set(params)-{"cursor","limit"} or any(len(params.getlist(k))!=1 for k in params):raise ValueError("parameters")
     limit=int(params.get("limit","50"))
     if not 1<=limit<=100:raise ValueError("limit")
@@ -235,3 +237,65 @@ def api_list(request:Request):
     except AccessDenied:return api_response(status=403,code="forbidden",message="Недостаточно прав")
     except ValueError:return api_response(status=422,code="invalid_page",message="Недействительный курсор или лимит")
     except (DatabaseError,PoolTimeout):return api_response(status=503,code="unavailable",message="Повторите позже")
+
+
+# Queue timestamps for message-backed jobs use the immutable message creation time.
+QUEUE_SOURCES={
+ "inbox":("inbox_event q","q.id","q.created_at","q.account_id","q.attempts","NULL::timestamptz"),
+ "outbox":("outbox q JOIN message m ON m.tenant_id=q.tenant_id AND m.id=q.message_id","q.message_id","m.created_at","m.account_id","q.attempts","q.next_attempt_at"),
+ "bitrix_delivery":("bitrix_delivery q JOIN message m ON m.tenant_id=q.tenant_id AND m.id=q.message_id","q.message_id","m.created_at","m.account_id","q.attempts","q.next_attempt_at"),
+ "bitrix_receipt":("bitrix_receipt q JOIN message m ON m.tenant_id=q.tenant_id AND m.id=q.message_id","q.message_id","m.created_at","m.account_id","q.attempts","q.next_attempt_at"),
+ "crm_operation":("crm_operation q JOIN crm_binding b ON b.tenant_id=q.tenant_id AND b.id=q.binding_id","q.id","q.created_at","b.account_id","q.attempts","q.next_attempt_at"),
+ "cleanup":("bitrix_cleanup q JOIN bitrix_installation i ON i.tenant_id=q.tenant_id AND i.id=q.installation_id","q.id","i.uninstalled_at","NULL::uuid","NULL::integer","NULL::timestamptz"),
+}
+
+def chronological_cursor(raw,pepper,user,tenant,role,scope):
+    if raw is None:return None,None
+    if len(raw)>200:raise ValueError("cursor")
+    stamp,key,sig=raw.split("|")
+    dt=datetime.fromisoformat(stamp)
+    uid=UUID(key)
+    if dt.tzinfo is None:raise ValueError("cursor")
+    if not hmac.compare_digest(sig,cursor_signature(pepper,user,tenant,role,scope,stamp+"|"+key)):raise ValueError("cursor")
+    return dt,uid
+
+def chronological_page(request,user,tenant,role,path):
+    params=request.query_params
+    allowed={"cursor","limit"}|({"kind"} if path=="/ui/queues" else set())
+    if set(params)-allowed or any(len(params.getlist(k))!=1 for k in params):raise ValueError("parameters")
+    limit=int(params.get("limit","50"))
+    if not 1<=limit<=100:raise ValueError("limit")
+    kind=params.get("kind","outbox") if path=="/ui/queues" else "audit"
+    if kind!="audit" and kind not in QUEUE_SOURCES:raise ValueError("kind")
+    if path=="/ui/queues" and kind=="audit":raise ValueError("kind")
+    if role=="operator" and kind in ("cleanup","audit"):raise AccessDenied()
+    pool=config(request)[1]
+    pepper=config(request)[3]
+    scope=path+":"+kind
+    stamp,key=chronological_cursor(params.get("cursor"),pepper,user,tenant,role,scope)
+    if role=="operator":
+        with pool.connection() as conn,conn.transaction():
+            conn.execute("SELECT set_config('gateway.user_id',%s,true)",(str(user),))
+            conn.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(tenant),))
+            accounts=[r[0] for r in conn.execute("SELECT account_id FROM membership_account WHERE tenant_id=%s AND user_id=%s",(tenant,user)).fetchall()]
+    else:accounts=[None]
+    rows=[]
+    for account in accounts:
+        with _authorized_transaction(pool,user,tenant,"audit.read" if kind=="audit" else "message.read",account) as conn:
+            if kind=="audit":
+                query="SELECT id,created_at,action,result,target_id FROM audit_event WHERE tenant_id=%s AND (%s::timestamptz IS NULL OR (created_at,id)<(%s,%s)) ORDER BY created_at DESC,id DESC LIMIT %s"
+                args=(tenant,stamp,stamp,key,limit+1)
+                fields=("id","created_at","action","result","target_id")
+            else:
+                source,uid,ts,acct,attempts,due=QUEUE_SOURCES[kind]
+                query=f"SELECT {uid},{ts},q.status,{acct},{attempts},{due} FROM {source} WHERE q.tenant_id=%s AND (%s::uuid IS NULL OR {acct}=%s) AND (%s::timestamptz IS NULL OR ({ts},{uid})<(%s,%s)) ORDER BY {ts} DESC,{uid} DESC LIMIT %s"
+                args=(tenant,account,account,stamp,stamp,key,limit+1)
+                fields=("id","created_at","status","account_id","attempts","next_attempt_at")
+            rows.extend(conn.execute(query,args).fetchall())
+            rows=sorted(rows,key=lambda row:(row[1],row[0]),reverse=True)[:limit+1]
+    next_cursor=None
+    if len(rows)>limit:
+        uid,ts=rows[limit-1][:2]
+        raw=ts.isoformat()+"|"+str(uid)
+        next_cursor=raw+"|"+cursor_signature(pepper,user,tenant,role,scope,raw)
+    return [dict(zip(fields,row)) for row in rows[:limit]],next_cursor
