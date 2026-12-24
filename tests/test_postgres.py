@@ -675,7 +675,8 @@ def test_telegram_claim_filter(db,telegram_case):
         conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'other')",(t,other,chat))
     mid=send_message(pool,owner,t,other,chat,"hello","other-provider")
     assert claim(pool,service,t,telegram_only=True) is None
-    assert claim(pool,service,t)[0]==mid
+    assert claim(pool,service,t) is None
+    assert claim(pool,service,t,max_only=True)[0]==mid
 
 def test_telegram_retry_exhaustion(db,telegram_case):
     import httpx
@@ -739,7 +740,7 @@ def test_telegram_webhook_ingress(db):
         with psycopg.connect(db[0]) as conn:
             event,stored=conn.execute("SELECT id,payload FROM inbox_event WHERE tenant_id=%s",(t,)).fetchone()
             assert stored==payload
-        with pytest.raises(ValueError,match="telegram ingress"):
+        with pytest.raises(ValueError,match="provider ingress materializer"):
             materialize(pool,user,t,event,a,uuid4(),"hello")
         mid=materialize_telegram(pool,user,t,event)
         assert mid and materialize_telegram(pool,user,t,event) is None
