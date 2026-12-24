@@ -1875,7 +1875,7 @@ def test_lifecycle_cleanup(db,reply_case,kind,caplog):
     def handler(request):
         calls.append(request.url.path)
         if kind=="timeout":raise httpx.ReadTimeout("secret "+auth["access_token"])
-        return httpx.Response(401 if kind=="revoked" else 200,json={"error":"expired_token"} if kind=="revoked" else {"result":True})
+        return httpx.Response(401 if kind=="revoked" else 200,json={"error":"expired_token"} if kind=="revoked" else {"result":{"count":1} if request.url.path.endswith("event.unbind") else {"result":True} if request.url.path.endswith("imconnector.unregister") else True})
     for _ in range(3):assert work_once(pool,service,t,i,ring,make(handler))
     assert not work_once(pool,service,t,i,ring,make(handler))
     assert len(calls)==3
