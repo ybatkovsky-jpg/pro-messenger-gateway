@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 9]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 10]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 9
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 10
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"010_failure.sql"
+    p=tmp_path/"011_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='010_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='011_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -1294,3 +1294,33 @@ def test_open_lines_rls_fk(db,line_case):
     with tenant_transaction(pool,foreign) as conn:
         with pytest.raises(psycopg.errors.ForeignKeyViolation),conn.transaction():
             conn.execute("INSERT INTO bitrix_line(tenant_id,id,installation_id,line_id,connector_id,account_id) VALUES (%s,%s,%s,13,'foreign_installation',%s)",(foreign,uuid4(),i,other_account))
+
+
+def test_bitrix_delivery_queue(db,line_case):
+    from backend.connectors.bitrix_delivery import claim,finish
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=line_case
+    mid,conv=uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'123')",(t,account,conv))
+        conn.execute("""INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body,inbound_provider_message_id,inbound_sender_id,inbound_sent_at)
+            VALUES (%s,%s,%s,%s,'inbound','queue-test','hello','456','789',now())""",(t,account,conv,mid))
+        for _ in range(2):
+            conn.execute("INSERT INTO bitrix_delivery(tenant_id,message_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",(t,mid))
+    assert claim(pool,service,t,i) is None
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,attempts FROM bitrix_delivery WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("blocked",0)
+        conn.execute("UPDATE bitrix_line SET active=true WHERE tenant_id=%s AND id=%s",(t,binding))
+    row,lease=claim(pool,service,t,i)
+    assert row[0]==mid and row[1]==binding
+    assert claim(pool,service,t,i) is None
+    assert not finish(pool,service,t,mid,uuid4(),"accepted")
+    assert finish(pool,service,t,mid,lease,"retry",10)
+    assert claim(pool,service,t,i) is None
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("UPDATE bitrix_delivery SET next_attempt_at=now()-interval '1 second' WHERE tenant_id=%s AND message_id=%s",(t,mid))
+    row,second=claim(pool,service,t,i)
+    assert not finish(pool,service,t,mid,lease,"accepted")
+    assert finish(pool,service,t,mid,second,"accepted")
+    assert claim(pool,service,t,i) is None
+    with tenant_transaction(pool,foreign) as conn:
+        assert conn.execute("SELECT * FROM bitrix_delivery").fetchall()==[]
