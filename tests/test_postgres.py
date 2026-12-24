@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 5]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 6]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 5
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 6
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"006_failure.sql"
+    p=tmp_path/"007_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='006_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='007_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -549,3 +549,151 @@ def test_consent_rls_and_rollback(db,seeded,identities,monkeypatch):
             for statement in ("DELETE FROM consent","TRUNCATE consent","UPDATE consent SET source='written'"):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege),conn.transaction():
                     conn.execute(statement)
+
+
+@pytest.mark.parametrize("status,expected",[(200,"accepted"),(429,"pending"),(503,"pending"),(400,"failed"),(401,"failed"),(403,"failed"),(404,"failed"),(0,"uncertain")])
+def test_telegram_outbound(db,status,expected):
+    import httpx
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.credentials import Keyring,store
+    from backend.auth import send_message
+    t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'telegram')",(t,))
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','bot')",(t,account))
+        conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'12345')",(t,account,chat))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    token=("123:"+secrets.token_hex(16)).encode()
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        assert request.url.path.endswith("/sendMessage")
+        if status==0:
+            raise httpx.ReadTimeout("fake timeout",request=request)
+        return httpx.Response(status,json={"ok":status==200,"result":{"message_id":42},"parameters":{"retry_after":120}})
+    with ConnectionPool(db[1],min_size=1,max_size=2) as pool:
+        store(pool,owner,t,account,"telegram",ring,token)
+        mid=send_message(pool,owner,t,account,chat,"hello","telegram-test")
+        client=TelegramClient(httpx.MockTransport(handler))
+        assert work_telegram_once(pool,service,t,ring,client)
+        with psycopg.connect(db[0]) as conn:
+            row=conn.execute("SELECT status,provider_message_id,attempts,next_attempt_at>now()+interval '110 seconds' FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()
+            assert row[:3]==(expected,"42" if status==200 else None,1)
+            if status==429:
+                assert row[3]
+        assert not work_telegram_once(pool,service,t,ring,client)
+        assert len(calls)==1
+
+
+@pytest.fixture
+def telegram_case(db):
+    from backend.credentials import Keyring,store
+    t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'telegram edge')",(t,))
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'telegram','bot')",(t,account))
+        conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'12345')",(t,account,chat))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+    service=service_identity(db,t)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    with ConnectionPool(db[1],min_size=1,max_size=4) as pool:
+        store(pool,owner,t,account,"telegram",ring,("123:"+secrets.token_hex(16)).encode())
+        yield pool,t,account,chat,owner,service,ring
+
+def test_telegram_revoked_dispatch(db,telegram_case):
+    import httpx
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.auth import send_proactive,send_message
+    from backend.consent import grant,revoke
+    pool,t,a,c,owner,service,ring=telegram_case
+    cid=grant(pool,owner,t,a,"telegram","12345","marketing","written")
+    mid=send_proactive(pool,owner,t,a,c,"hello","proactive","marketing")
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT proactive_scope FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()==("marketing",)
+        assert conn.execute("SELECT account_id,provider,external_subject_id,scope,revoked_at FROM consent WHERE tenant_id=%s AND id=%s",(t,cid)).fetchone()==(a,"telegram","12345","marketing",None)
+    assert revoke(pool,owner,t,a,"telegram","12345","marketing")
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200,json={"ok":True,"result":{"message_id":42}})
+    client=TelegramClient(httpx.MockTransport(handler))
+    assert work_telegram_once(pool,service,t,ring,client)
+    assert not calls
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,provider_message_id FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("failed",None)
+        assert conn.execute("SELECT status FROM delivery_attempt WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchall()==[("failed",)]
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND target_id=%s AND action='queue.process'",(t,mid)).fetchone()[0]==2
+    reactive=send_message(pool,owner,t,a,c,"reply","reactive")
+    assert work_telegram_once(pool,service,t,ring,client)
+    assert len(calls)==1
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reactive)).fetchone()==("accepted",)
+
+def test_telegram_concurrent_and_fenced(db,telegram_case):
+    import httpx
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.auth import send_message
+    from backend.queue import finish
+    from threading import Event
+    pool,t,a,c,owner,service,ring=telegram_case
+    mid=send_message(pool,owner,t,a,c,"hello","concurrent")
+    entered,release=Event(),Event()
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        entered.set()
+        assert release.wait(10)
+        return httpx.Response(200,json={"ok":True,"result":{"message_id":42}})
+    client=TelegramClient(httpx.MockTransport(handler))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(work_telegram_once,pool,service,t,ring,client)
+        try:
+            assert entered.wait(10)
+            with psycopg.connect(db[0]) as conn:
+                token,attempt=conn.execute("SELECT lease_token,attempts FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()
+            second=executor.submit(work_telegram_once,pool,service,t,ring,client)
+            assert second.result(timeout=10) is False
+        finally:
+            release.set()
+        assert first.result(timeout=10) is True
+    assert len(calls)==1
+    assert finish(pool,service,t,(mid,token,attempt),"accepted",provider_message_id="99") is False
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,provider_message_id FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("accepted","42")
+
+def test_telegram_claim_filter(db,telegram_case):
+    from backend.auth import send_message
+    from backend.queue import claim
+    pool,t,a,c,owner,service,ring=telegram_case
+    other,chat=uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account VALUES (%s,%s,'max','other')",(t,other))
+        conn.execute("INSERT INTO conversation VALUES (%s,%s,%s,'other')",(t,other,chat))
+    mid=send_message(pool,owner,t,other,chat,"hello","other-provider")
+    assert claim(pool,service,t,telegram_only=True) is None
+    assert claim(pool,service,t)[0]==mid
+
+def test_telegram_retry_exhaustion(db,telegram_case):
+    import httpx
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.auth import send_message
+    pool,t,a,c,owner,service,ring=telegram_case
+    mid=send_message(pool,owner,t,a,c,"hello","retry")
+    calls=[]
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(503)
+    client=TelegramClient(httpx.MockTransport(handler))
+    for attempt in range(1,6):
+        assert work_telegram_once(pool,service,t,ring,client)
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT status,attempts FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,mid)).fetchone()==("pending" if attempt<5 else "failed",attempt)
+            conn.execute("UPDATE outbox SET next_attempt_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s",(t,mid))
+    assert not work_telegram_once(pool,service,t,ring,client)
+    assert len(calls)==5
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM delivery_attempt WHERE tenant_id=%s AND message_id=%s ORDER BY attempt",(t,mid)).fetchall()==[("retry",)]*4+[("failed",)]

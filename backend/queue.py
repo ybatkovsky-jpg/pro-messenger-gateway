@@ -43,7 +43,7 @@ def materialize(pool,user,tenant, event, account, conversation, body, after_mess
         _append(conn,user,tenant,"queue.process",message)
         return message
 
-def claim(pool,user,tenant, lease_seconds=60):
+def claim(pool,user,tenant, lease_seconds=60,*,telegram_only=False):
     if lease_seconds <= 0:
         raise ValueError("positive lease required")
     with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
@@ -55,7 +55,7 @@ def claim(pool,user,tenant, lease_seconds=60):
             conn.execute("UPDATE outbox SET status='uncertain',lease_token=NULL,lease_expires_at=NULL,last_error='lease expired' WHERE tenant_id=%s AND message_id=%s",(tenant,message))
             _append(conn,user,tenant,"queue.process",message)
         row = conn.execute("""SELECT message_id,attempts FROM outbox WHERE tenant_id=%s AND status='pending'
-          AND next_attempt_at<=clock_timestamp() AND attempts<%s ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,MAX_ATTEMPTS)).fetchone()
+          AND next_attempt_at<=clock_timestamp() AND attempts<%s AND (NOT %s OR EXISTS (SELECT 1 FROM message m JOIN channel_account a ON a.tenant_id=m.tenant_id AND a.id=m.account_id WHERE m.tenant_id=outbox.tenant_id AND m.id=outbox.message_id AND m.direction='outbound' AND a.provider='telegram')) ORDER BY next_attempt_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED""",(tenant,MAX_ATTEMPTS,telegram_only)).fetchone()
         if not row:
             return None
         message,attempts=row
@@ -66,10 +66,12 @@ def claim(pool,user,tenant, lease_seconds=60):
         _append(conn,user,tenant,"queue.process",message)
         return message,token,attempts+1
 
-def finish(pool,user,tenant,job,outcome,retry_after=0):
+def finish(pool,user,tenant,job,outcome,retry_after=0,*,provider_message_id=None):
     message,token,attempt=job
     if outcome not in ("accepted","retry","failed","uncertain"):
         raise ValueError("unknown outcome")
+    if provider_message_id is not None and outcome!='accepted':
+        raise ValueError('invalid provider acceptance')
     status=outcome
     delay=0
     if outcome=="retry":
@@ -77,10 +79,10 @@ def finish(pool,user,tenant,job,outcome,retry_after=0):
         delay=max(retry_after,min(300,2**attempt+random.random()))
     with _authorized_transaction(pool,user,tenant,"queue.process") as conn:
         row=conn.execute("""UPDATE outbox SET status=%s,lease_token=NULL,lease_expires_at=NULL,
-          next_attempt_at=clock_timestamp()+%s*interval '1 second',last_error=%s
+          next_attempt_at=clock_timestamp()+%s*interval '1 second',last_error=%s,provider_message_id=%s
           WHERE tenant_id=%s AND message_id=%s AND lease_token=%s AND status='processing'
           AND lease_expires_at>clock_timestamp() RETURNING message_id""",
-          (status,delay,None if outcome=="accepted" else outcome,tenant,message,token)).fetchone()
+          (status,delay,None if outcome=="accepted" else outcome,provider_message_id,tenant,message,token)).fetchone()
         if not row:
             return False
         conn.execute("UPDATE delivery_attempt SET status=%s,finished_at=clock_timestamp() WHERE tenant_id=%s AND message_id=%s AND lease_token=%s",
