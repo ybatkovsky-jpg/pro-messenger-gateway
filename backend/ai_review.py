@@ -31,6 +31,8 @@ def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
                 ON CONFLICT DO NOTHING""",(tenant,account,conversation))
             flags=conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s FOR UPDATE",(tenant,account,conversation)).fetchone()
             if any(flags):raise AgentDenied("conversation blocked")
+            fresh=conn.execute("""SELECT c.inbound_revision,r.inbound_revision FROM conversation c JOIN ai_run r ON r.tenant_id=c.tenant_id AND r.account_id=c.account_id AND r.conversation_id=c.id JOIN ai_draft d ON d.tenant_id=r.tenant_id AND d.run_id=r.id WHERE c.tenant_id=%s AND c.account_id=%s AND c.id=%s AND d.id=%s FOR SHARE OF c""",(tenant,account,conversation,draft)).fetchone()
+            if not fresh or fresh[1] is None or fresh[0]!=fresh[1]:raise AgentDenied("stale conversation context")
             from backend.auth import _reactive_reply_locked
             mid,created=_reactive_reply_locked(conn,user,tenant,account,conversation,body,draft)
             if not created:raise AgentDenied("reply identity conflict")
