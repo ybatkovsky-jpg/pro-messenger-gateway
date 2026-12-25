@@ -3353,3 +3353,28 @@ def test_ai_concurrent_review_single_decision(db,delivery_case):
         assert conn.execute("SELECT decision FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchall()==[(winner,)]
         assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+int(winner=="approved")
         assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s",(t,draft)).fetchone()==(1,)
+
+
+def test_ai_pending_reply_cancel_on_opt_out(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review,set_control
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    reply,created=review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    assert created
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("pending",)
+    assert set_control(pool,owner,t,account,conv,opt_out=True)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed","ai conversation blocked")
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='queue.process' AND target_id=%s",(t,reply)).fetchone()==(1,)
+    assert set_control(pool,owner,t,account,conv,opt_out=False)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed",)
