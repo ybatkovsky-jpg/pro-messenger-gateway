@@ -1,5 +1,7 @@
 ARG PYTHON_BASE
 FROM ${PYTHON_BASE}
+ARG PYTHON_BASE
+RUN python -c 'import os,re; assert re.fullmatch(r".+@sha256:[0-9a-f]{64}",os.environ["PYTHON_BASE"]), "digest required"'
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt .
