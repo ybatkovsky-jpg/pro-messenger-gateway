@@ -6,11 +6,36 @@ from backend.auth import _authorized_transaction,AccessDenied
 class AgentDenied(ValueError):pass
 
 
+
+def denied_audit(action,target,permission):
+    """Record authorized AI denials only after the domain transaction unwinds."""
+    from functools import wraps
+    from inspect import signature
+    import logging
+    def decorate(fn):
+        sig=signature(fn)
+        @wraps(fn)
+        def wrapped(*args,**kwargs):
+            try:
+                return fn(*args,**kwargs)
+            except AgentDenied:
+                try:
+                    values=sig.bind(*args,**kwargs).arguments
+                    from backend.audit import _append
+                    with _authorized_transaction(values["pool"],values["user"],values["tenant"],permission,values["account"]) as conn:
+                        _append(conn,values["user"],values["tenant"],action,values[target],result="denied",request_id=values.get("request_key"))
+                except Exception:
+                    logging.getLogger(__name__).error("AI denial audit could not be persisted")
+                raise
+        return wrapped
+    return decorate
+
 def require_control(conn,tenant,account,conversation):
     conn.execute("INSERT INTO ai_conversation_control(tenant_id,account_id,conversation_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",(tenant,account,conversation))
     flags=conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s FOR UPDATE",(tenant,account,conversation)).fetchone()
     if any(flags):raise AgentDenied("conversation blocked")
 
+@denied_audit('ai.start','conversation','message.send')
 def start_run(pool,user,tenant,account,conversation,request_key):
     user,tenant,account,conversation,request_key=map(lambda x:UUID(str(x)),(user,tenant,account,conversation,request_key))
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
@@ -43,6 +68,7 @@ class MockProvider:
     def draft(self):
         return {"action":"draft","body":"Спасибо за обращение. Специалист уточнит детали."}
 
+@denied_audit('ai.draft','run','message.send')
 def mock_draft(pool,user,tenant,account,run,provider):
     if type(provider) is not MockProvider:raise AgentDenied("mock provider required")
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
