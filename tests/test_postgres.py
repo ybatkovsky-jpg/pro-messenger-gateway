@@ -3240,3 +3240,36 @@ def test_credential_privacy_canary(db,delivery_case,caplog):
     assert marker not in str(err.value)
     assert marker not in repr(read(pool,owner,t))
     assert marker not in caplog.text
+
+
+def _max_dispatch_process(dsn,tenant,account,barrier,results):
+    import time
+    from backend.connectors.max_worker import dispatch_boundary
+    with ConnectionPool(dsn,min_size=1,max_size=2) as pool:
+        barrier.wait(timeout=30)
+        for _ in range(3):
+            with dispatch_boundary(pool,tenant,account):
+                results.put(time.monotonic_ns())
+
+
+def test_max_dispatch_multiprocess(db):
+    """Independent processes and PG sessions; dispatch boundary only."""
+    import multiprocessing
+    ctx=multiprocessing.get_context("spawn")
+    barrier=ctx.Barrier(3)
+    results=ctx.Queue()
+    tenant,account=uuid4(),uuid4()
+    workers=[ctx.Process(target=_max_dispatch_process,args=(db[1],tenant,account,barrier,results)) for _ in range(3)]
+    try:
+        for worker in workers:worker.start()
+        stamps=sorted(results.get(timeout=60) for _ in range(9))
+        for worker in workers:
+            worker.join(timeout=15)
+            assert worker.exitcode==0
+        for stamp in stamps:
+            assert sum(stamp<=x<stamp+1_000_000_000 for x in stamps)<=2
+    finally:
+        for worker in workers:
+            if worker.is_alive():worker.terminate()
+            if worker.pid is not None:worker.join(timeout=10)
+        results.close()
