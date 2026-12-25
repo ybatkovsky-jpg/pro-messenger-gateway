@@ -1,4 +1,4 @@
-import os
+﻿import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -4039,3 +4039,54 @@ def test_ai_review_http_denies_stale_context_and_revoked_account(db,delivery_cas
         assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()[0]==0
         assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND result='denied'",(t,)).fetchone()[0]>=2
         assert conn.execute("SELECT active FROM channel_account WHERE tenant_id=%s AND id=%s",(t,account)).fetchone()==(False,)
+
+
+def test_ai_concurrent_approve_vs_admin_policy_disable(db,delivery_case):
+    """Approval racing an administrative policy disable must never leave a pending reply."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    outcomes=[]
+    for n in range(6):
+        run,_=start_run(pool,owner,t,account,conv,uuid4())
+        draft=mock_draft(pool,owner,t,account,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        barrier=Barrier(2)
+        def approve():
+            barrier.wait(timeout=10)
+            try:return ("approved",review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0])
+            except AgentDenied as exc:return ("denied",str(exc))
+            except Exception as exc:return ("error",repr(exc))
+        def disable():
+            barrier.wait(timeout=10)
+            try:
+                with psycopg.connect(db[0],autocommit=True) as conn:
+                    conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+                return ("disabled",True)
+            except Exception as exc:return ("error",repr(exc))
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                a=ex.submit(approve)
+                d=ex.submit(disable)
+                approval,disabled=a.result(timeout=30),d.result(timeout=30)
+            assert approval[0] in ("approved","denied"),approval
+            assert disabled==("disabled",True),disabled
+            outcomes.append(approval[0])
+            with psycopg.connect(db[0]) as conn:
+                if approval[0]=="approved":
+                    row=conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,approval[1])).fetchone()
+                    assert row==("failed","ai administrative control disabled"),(approval,row)
+                    assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(1,)
+                else:
+                    assert approval[1]=="agent disabled",approval
+                    assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(0,)
+                    assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id IN (SELECT message_id FROM ai_review WHERE tenant_id=%s AND draft_id=%s AND message_id IS NOT NULL)",(t,t,draft)).fetchone()==(0,)
+        finally:
+            with psycopg.connect(db[0],autocommit=True) as conn:
+                conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+    assert set(outcomes)<={"approved","denied"}
