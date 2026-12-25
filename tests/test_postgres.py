@@ -71,7 +71,7 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 27
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 28
 
 def test_rollback_and_checksum(db,tmp_path):
     p=tmp_path/"028_failure.sql"
