@@ -4090,3 +4090,80 @@ def test_ai_concurrent_approve_vs_admin_policy_disable(db,delivery_case):
             with psycopg.connect(db[0],autocommit=True) as conn:
                 conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
     assert set(outcomes)<={"approved","denied"}
+
+
+def test_ai_worker_claim_vs_admin_policy_disable(db,delivery_case):
+    """Disable before claim prevents HTTP; a claimed in-flight send completes and is not cancelled."""
+    import time
+    import httpx
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    from backend.credentials import store
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    store(pool,owner,t,account,"telegram",ring,("123:"+secrets.token_hex(16)).encode())
+    def make_reply():
+        run,_=start_run(pool,owner,t,account,conv,uuid4())
+        draft=mock_draft(pool,owner,t,account,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        return review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0]
+    # Disable first: the pending AI reply is cancelled and the worker makes no HTTP call.
+    reply=make_reply()
+    calls=[]
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+    def forbidden(request):
+        calls.append(request)
+        return httpx.Response(200,json={"ok":True,"result":{"message_id":1}})
+    assert work_telegram_once(pool,service,t,ring,TelegramClient(httpx.MockTransport(forbidden))) is False
+    assert calls==[]
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed","ai administrative control disabled")
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+    outcomes=[]
+    for n in range(6):
+        reply=make_reply()
+        barrier=Barrier(2)
+        called=[]
+        def handler(request):
+            called.append(request)
+            time.sleep(0.12)
+            return httpx.Response(200,json={"ok":True,"result":{"message_id":7000+n}})
+        def worker():
+            barrier.wait(timeout=10)
+            try:return ("worker",work_telegram_once(pool,service,t,ring,TelegramClient(httpx.MockTransport(handler))))
+            except Exception as exc:return ("error",repr(exc))
+        def disable():
+            barrier.wait(timeout=10)
+            try:
+                with psycopg.connect(db[0],autocommit=True) as conn:
+                    conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+                return ("disabled",True)
+            except Exception as exc:return ("error",repr(exc))
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                w=ex.submit(worker)
+                d=ex.submit(disable)
+                w,d=w.result(timeout=30),d.result(timeout=30)
+            assert w[0]!="error" and d==("disabled",True),(w,d)
+            with psycopg.connect(db[0]) as conn:
+                row=conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()
+                cancels=conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()[0]
+            if called:
+                assert row[0]=="accepted",(w,row)
+                assert cancels==0
+                outcomes.append("sent")
+            else:
+                assert row==("failed","ai administrative control disabled"),row
+                assert cancels==1,(row,cancels)
+                outcomes.append("cancelled")
+        finally:
+            with psycopg.connect(db[0],autocommit=True) as conn:
+                conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+    assert len(outcomes)==6
