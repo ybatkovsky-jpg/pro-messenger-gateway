@@ -71,7 +71,7 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 26
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 27
 
 def test_rollback_and_checksum(db,tmp_path):
     p=tmp_path/"028_failure.sql"
@@ -80,7 +80,7 @@ def test_rollback_and_checksum(db,tmp_path):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='027_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='028_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -3273,3 +3273,37 @@ def test_max_dispatch_multiprocess(db):
             if worker.is_alive():worker.terminate()
             if worker.pid is not None:worker.join(timeout=10)
         results.close()
+
+
+def test_ai_global_account_kill_switches(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    from backend.ai_review import review,edit_draft
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    try:
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE ai_global_control SET enabled=false")
+        with pytest.raises(AgentDenied):read_tool(pool,owner,t,account,run,"current_conversation",{})
+        with pytest.raises(AgentDenied):mock_draft(pool,owner,t,account,run,MockProvider())
+    finally:
+        with psycopg.connect(db[0]) as conn:conn.execute("UPDATE ai_global_control SET enabled=true")
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with psycopg.connect(db[0]) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        conn.execute("INSERT INTO ai_account_control VALUES (%s,%s,false)",(t,account))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()
+    with pytest.raises(AgentDenied):start_run(pool,owner,t,account,conv,uuid4())
+    with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,draft,"edited")
+    with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==before
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action IN ('ai.start','ai.draft')",(t,)).fetchone()==(2,)
+    with tenant_transaction(pool,t) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("UPDATE ai_global_control SET enabled=true")
