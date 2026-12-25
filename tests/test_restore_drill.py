@@ -71,3 +71,22 @@ def test_restore_success_cleanup(monkeypatch, tmp_path):
     drill.restore_archive(archive, key, "unused", path)
     assert len(calls) == 1
     assert not path.exists()
+
+
+@pytest.mark.parametrize("value", ["", "zz", "ab" * 31, "ab" * 33])
+def test_invalid_credential_key(monkeypatch, value):
+    monkeypatch.setenv("CREDENTIAL_KEY_HEX", value)
+    with pytest.raises(RuntimeError, match="valid credential key required"):
+        drill.credential_key()
+
+
+def test_credential_key_external_recovery(monkeypatch):
+    key = bytes(range(32))
+    monkeypatch.setenv("CREDENTIAL_KEY_HEX", key.hex())
+    assert drill.credential_key() == key
+
+
+def test_credential_key_default_random(monkeypatch):
+    monkeypatch.delenv("CREDENTIAL_KEY_HEX", raising=False)
+    first, second = drill.credential_key(), drill.credential_key()
+    assert len(first) == 32 and first != second

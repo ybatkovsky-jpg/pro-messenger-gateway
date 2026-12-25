@@ -29,6 +29,16 @@ def backup_key():
     except (KeyError,ValueError):
         raise RuntimeError("valid backup key required") from None
 
+def credential_key():
+    raw=os.environ.get("CREDENTIAL_KEY_HEX")
+    if raw is None:return os.urandom(32)
+    try:
+        key=bytes.fromhex(raw)
+        if len(key)!=32:raise ValueError()
+        return key
+    except ValueError:
+        raise RuntimeError("valid credential key required") from None
+
 def restore_archive(encrypted,key,dst,dump):
     # Authenticate before creating plaintext or invoking PostgreSQL.
     plaintext=AESGCM(key).decrypt(encrypted[:12],encrypted[12:],b"gateway-backup-v1")
@@ -47,9 +57,9 @@ def main():
     if src==dst:raise RuntimeError("distinct databases required")
     if snapshot(dst):raise RuntimeError("target must be empty")
     marker, account = uuid4(), uuid4()
-    credential_key = os.urandom(32)
     synthetic = os.urandom(32)
-    envelope = Keyring({1:credential_key},1).encrypt(marker,account,'telegram',synthetic)
+    credential_key_value = credential_key()
+    envelope = Keyring({1:credential_key_value},1).encrypt(marker,account,'telegram',synthetic)
     with psycopg.connect(src) as c:
         c.execute("INSERT INTO tenant(id,name) VALUES (%s,'synthetic recovery marker')",(marker,))
         c.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram',%s)",(marker,account,str(account)))
@@ -78,7 +88,7 @@ def main():
             assert c.execute("SELECT name FROM tenant WHERE id=%s",(marker,)).fetchone()==("synthetic recovery marker",)
             assert c.execute("SELECT count(*) FROM pg_class WHERE relname IN ('tenant','message','outbox','inbox_event') AND relrowsecurity AND relforcerowsecurity").fetchone()==(4,)
             row=c.execute("SELECT key_version,nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s AND provider='telegram'",(marker,account)).fetchone()
-            if Keyring({1:credential_key},1).decrypt(marker,account,'telegram',*row)!=synthetic:
+            if Keyring({1:credential_key_value},1).decrypt(marker,account,'telegram',*row)!=synthetic:
                 raise RuntimeError("credential recovery mismatch")
             try:
                 Keyring({1:os.urandom(32)},1).decrypt(marker,account,'telegram',*row)
@@ -86,8 +96,17 @@ def main():
                 pass
             else:
                 raise RuntimeError("wrong credential key accepted")
+            # The restored database must still enforce FORCE RLS for the runtime role.
+            c.execute("SET ROLE gateway_runtime")
+            c.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(marker),))
+            assert c.execute("SELECT count(*) FROM tenant").fetchone()[0]==1
+            assert c.execute("SELECT count(*) FROM encrypted_credential").fetchone()[0]==1
+            c.execute("SELECT set_config('gateway.tenant_id',%s,true)",(str(uuid4()),))
+            assert c.execute("SELECT count(*) FROM tenant").fetchone()[0]==0
+            assert c.execute("SELECT count(*) FROM encrypted_credential").fetchone()[0]==0
+            c.execute("RESET ROLE")
         rto=time.monotonic()-start
         rpo=incident-marker_committed
-        print(json.dumps({"tables":len(expected),"integrity":"match","synthetic_key_recovery":"match","wrong_credential_key":"denied","backup_sha256":hashlib.sha256(encrypted).hexdigest(),"rto_s":rto,"marker_rpo_s":rpo,"snapshot_age_s":incident-backup_time}))
+        print(json.dumps({"tables":len(expected),"integrity":"match","synthetic_key_recovery":"match","wrong_credential_key":"denied","restored_runtime_isolation":"enforced","backup_sha256":hashlib.sha256(encrypted).hexdigest(),"rto_s":rto,"marker_rpo_s":rpo,"snapshot_age_s":incident-backup_time}))
         assert rto<=14400 and rpo<=86400
 if __name__=="__main__":main()
