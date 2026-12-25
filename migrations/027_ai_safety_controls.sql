@@ -14,7 +14,7 @@ BEGIN
  SELECT enabled INTO g FROM public.ai_global_control WHERE singleton FOR SHARE;
  IF NOT COALESCE(g,false) THEN RETURN false; END IF;
  SELECT enabled INTO a FROM public.ai_account_control
- WHERE tenant_id=NULLIF(current_setting('gateway.tenant_id',true),'')::uuid AND account_id=p_account FOR SHARE;
+ WHERE tenant_id=NULLIF(current_setting('gateway.tenant_id',true),'')::uuid AND account_id=p_account;
  RETURN COALESCE(a,true);
 END $$;
 REVOKE ALL ON FUNCTION lock_ai_controls(uuid) FROM PUBLIC;
