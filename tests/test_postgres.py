@@ -3990,3 +3990,50 @@ def test_ai_denied_operations_leave_durable_audit(db,delivery_case,monkeypatch,c
     with pytest.raises(AgentDenied,match="invalid decision"):
         review(pool,owner,t,account,draft,digest,uuid4(),"bogus-again")
     assert before==denied("ai.review",draft)==4
+
+
+def test_ai_review_http_denies_stale_context_and_revoked_account(db,delivery_case):
+    """HTTP approve is rejected for stale context and after account revoke, with no outbox."""
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from fastapi.testclient import TestClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    name="ai-http-deny-"+owner.hex
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        provision(conn,owner,name,"long-test-password")
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'new context')",(t,account,conv,uuid4(),str(uuid4())))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+        conv2=uuid4()
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,conv2,uuid4().hex))
+    run2,_=start_run(pool,owner,t,account,conv2,uuid4())
+    draft2=mock_draft(pool,owner,t,account,run2,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest2=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft2)).fetchone()[0]
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
+            base="/api/v1/ui/ai/"+str(account)+"/"
+            response=client.post(base+str(draft)+"/approve",json={"body_hash":digest,"request_key":str(uuid4())},headers=headers)
+            assert response.status_code==409
+            response=client.post("/api/v1/ui/accounts/"+str(account)+"/revoke",json={"request_key":str(uuid4()),"confirmation":"revoke"},headers=headers)
+            assert response.status_code==200
+            response=client.post(base+str(draft2)+"/approve",json={"body_hash":digest2,"request_key":str(uuid4())},headers=headers)
+            assert response.status_code in (403,409)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND result='denied'",(t,)).fetchone()[0]>=2
+        assert conn.execute("SELECT active FROM channel_account WHERE tenant_id=%s AND id=%s",(t,account)).fetchone()==(False,)
