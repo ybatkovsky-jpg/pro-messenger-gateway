@@ -3916,3 +3916,77 @@ def test_ai_admin_account_and_global_kill_switch_cancel_scoped_pending(db,delive
         with psycopg.connect(db[0],autocommit=True) as conn:
             conn.execute("UPDATE ai_global_control SET enabled=true WHERE singleton")
             conn.execute("DELETE FROM ai_account_control WHERE tenant_id=%s AND account_id=%s",(t,account))
+
+
+def test_ai_denied_operations_leave_durable_audit(db,delivery_case,monkeypatch,caplog):
+    """AgentDenied is audited after rollback, does not change domain state and is not masked."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    from backend.ai_review import review,set_control,edit_draft
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        before_outbox=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    def denied(action,target):
+        with psycopg.connect(db[0]) as conn:
+            return conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action=%s AND target_id=%s AND result='denied'",(t,action,target)).fetchone()[0]
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with pytest.raises(AgentDenied):mock_draft(pool,owner,t,account,run,MockProvider())
+    assert denied("ai.draft",run)==1
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    with pytest.raises(AgentDenied,match="invalid decision"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"bogus")
+    assert denied("ai.review",draft)==1
+    # opt-out blocks start_run, read_tool and review; each denial is recorded after rollback.
+    assert set_control(pool,owner,t,account,conv,opt_out=True)
+    with pytest.raises(AgentDenied,match="conversation blocked"):
+        start_run(pool,owner,t,account,conv,uuid4())
+    assert denied("ai.start",conv)==1
+    assert set_control(pool,owner,t,account,conv,opt_out=False)
+    run2,_=start_run(pool,owner,t,account,conv,uuid4())
+    assert set_control(pool,owner,t,account,conv,opt_out=True)
+    with pytest.raises(AgentDenied,match="conversation blocked"):
+        read_tool(pool,owner,t,account,run2,"current_conversation",{})
+    assert denied("ai.tool",run2)==1
+    with pytest.raises(AgentDenied,match="conversation blocked"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    assert denied("ai.review",draft)==2
+    assert set_control(pool,owner,t,account,conv,opt_out=False)
+    with pytest.raises(AgentDenied,match="invalid draft"):
+        edit_draft(pool,owner,t,account,draft,"bad\x00")
+    assert denied("ai.edit",draft)==1
+    ghost=uuid4()
+    with pytest.raises(AgentDenied,match="conversation unavailable"):
+        set_control(pool,owner,t,account,ghost,opt_out=True)
+    assert denied("ai.control",ghost)==1
+    # kill switch denial
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO ai_account_control(tenant_id,account_id,enabled) VALUES (%s,%s,false)",(t,account))
+    try:
+        with pytest.raises(AgentDenied,match="agent disabled"):
+            review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+        assert denied("ai.review",draft)==3
+    finally:
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conn.execute("DELETE FROM ai_account_control WHERE tenant_id=%s AND account_id=%s",(t,account))
+    # stale conversation context denial
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'newer context')",(t,account,conv,uuid4(),str(uuid4())))
+    with pytest.raises(AgentDenied,match="stale conversation context"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    assert denied("ai.review",draft)==4
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before_outbox
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(0,)
+    # audit persistence failure must not mask the original AgentDenied
+    import backend.audit as audit_module
+    def boom(*args,**kwargs):raise RuntimeError("audit unavailable")
+    monkeypatch.setattr(audit_module,"_append",boom)
+    before=denied("ai.review",draft)
+    with pytest.raises(AgentDenied,match="invalid decision"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"bogus-again")
+    assert before==denied("ai.review",draft)==4
