@@ -35,7 +35,7 @@ def main():
     if len(key)!=32:raise RuntimeError("32-byte backup key required")
     with tempfile.TemporaryDirectory() as tmp:
         dump=Path(tmp)/"source.dump"
-        subprocess.run(["pg_dump","-Fc","-f",str(dump)],env=dict(os.environ,PGDATABASE=src),check=True)
+        subprocess.run(["pg_dump","-Fc","-f",str(dump),src],check=True)
         backup_time=time.time()
         nonce=os.urandom(12)
         encrypted=nonce+AESGCM(key).encrypt(nonce,dump.read_bytes(),b"gateway-backup-v1")
