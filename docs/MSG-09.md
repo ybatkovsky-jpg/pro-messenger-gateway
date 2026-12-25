@@ -4,6 +4,8 @@ Status: PLAN / OPEN. Baseline main 3d62098dabc632908c659578c87f376fd29d8994.
 MSG-08 accepted mock-only at d39b973; owner PG16 372/372 twice; push 51687017374 and PR 51687025163 success.
 No production, live provider, WhatsApp or real LLM calls. Isolated synthetic data only. No deployment or merge without separate owner GO.
 
+Mock-only RC update 2026-12-25: engineering evidence for 09A/09C/09D/09E/09G is recorded in `docs/MSG-09I-EVIDENCE.md`. 09B real browser/proxy, 09F isolated HTTPS perimeter, 09H Docker digest/build remain deferred-OPEN for live per owner decision. No merge; owner GO pending.
+
 ## Execution order and acceptance matrix
 
 | Gate | Scope | Required evidence | Status |

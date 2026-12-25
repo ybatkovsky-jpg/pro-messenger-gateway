@@ -52,3 +52,11 @@ All measurements below are supervisor-reported, not independently rerun here. Hi
 - 09E adb6fa0 privacy deletion/isolation/reapply/canary tooling; supervisor privacy drill PASS: preview/delete 7 rows, dump/restore/reapply zero remaining, repeated reapply idempotent, one ledger record. Retention dry-run preview only; automatic deletion requires owner/legal approval.
 - 09B real proxy/browser, 09F HTTPS perimeter, 09H Docker digest/build and live credentials remain deferred-OPEN under mock-only owner decision. No live/prod/merge authorization.
 Mock-only NO-GO pending residual worker race evidence and two fresh full PG16 runs plus exact final push/PR CI. No final count inferred from targeted tests.
+
+## Mock-only RC candidate — worker race closed at 87062bf, 2026-12-25
+`test_ai_worker_claim_vs_admin_policy_disable` (87062bf) PASSED 8.64s (rerun 12.31s):
+- disable-before-claim: pending AI-approved reply is failed (`ai administrative control disabled`); `work_telegram_once` with mock transport returned False and made zero HTTP requests;
+- barrier race, 6 iterations: the worker claimed first each time; the in-flight mock HTTP send (0.12s delay) finished `accepted`; `ai_control_cancellation` had zero rows for those replies (processing is not cancelled); no exception/deadlock in either thread;
+- policy reset to enabled=true in finally. This closes the worker claim vs administrative disable residual recorded above for the tested schedules; no universal deadlock-freedom proof is claimed.
+
+Full local PG16 regression at 234c554: 411 passed, 1 warning, 229.17s; CI push 51725094954 and PR 51725101251 success. CI for 87062bf and two fresh final full PG16 runs on the exact final SHA are recorded by the supervisor in the PR #22 comment and local session state. 09B real browser/proxy, 09F isolated HTTPS perimeter, 09H Docker image/digest/build and live credentials remain deferred-OPEN under the owner mock-only scope. PR #22 remains draft; merge/live/prod/LLM/WA are not authorized. Owner GO pending.
