@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 26]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 27]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -74,7 +74,7 @@ def test_concurrent_migrate_and_repeat(db):
         assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 26
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"027_failure.sql"
+    p=tmp_path/"028_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
