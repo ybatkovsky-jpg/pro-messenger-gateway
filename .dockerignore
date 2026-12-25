@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!requirements.txt
+!backend/
+!backend/**
+!migrations/
+!migrations/**
+**/__pycache__
+**/*.pyc
