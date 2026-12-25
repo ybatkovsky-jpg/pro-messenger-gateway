@@ -1,4 +1,5 @@
 """Disposable PG16 source and empty target; DSNs via environment."""
+from uuid import uuid4
 import os, subprocess, tempfile, time, hashlib, json
 from pathlib import Path
 import psycopg
@@ -24,6 +25,10 @@ def main():
     src,dst=os.environ["BACKUP_SOURCE_DSN"],os.environ["BACKUP_TARGET_DSN"]
     if src==dst:raise RuntimeError("distinct databases required")
     if snapshot(dst):raise RuntimeError("target must be empty")
+    marker=uuid4()
+    with psycopg.connect(src) as c:
+        c.execute("INSERT INTO tenant(id,name) VALUES (%s,'synthetic recovery marker')",(marker,))
+    marker_committed=time.time()
     expected=snapshot(src)
     if not expected:raise RuntimeError("source must contain migrated data")
     key=bytes.fromhex(os.environ["BACKUP_KEY_HEX"])
@@ -35,7 +40,10 @@ def main():
         nonce=os.urandom(12)
         encrypted=nonce+AESGCM(key).encrypt(nonce,dump.read_bytes(),b"gateway-backup-v1")
         output=Path(os.environ["BACKUP_OUTPUT"])
-        with output.open("xb") as f:f.write(encrypted)
+        with os.fdopen(os.open(output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as f:
+            f.write(encrypted)
+            f.flush()
+            os.fsync(f.fileno())
         dump.unlink()
         incident=time.time()
         start=time.monotonic()
@@ -43,8 +51,11 @@ def main():
         dump.write_bytes(AESGCM(key).decrypt(recovered[:12],recovered[12:],b"gateway-backup-v1"))
         subprocess.run(["pg_restore","--exit-on-error","-d",dst,str(dump)],check=True)
         assert snapshot(dst)==expected
+        with psycopg.connect(dst) as c:
+            assert c.execute("SELECT name FROM tenant WHERE id=%s",(marker,)).fetchone()==("synthetic recovery marker",)
+            assert c.execute("SELECT count(*) FROM pg_class WHERE relname IN ('tenant','message','outbox','inbox_event') AND relrowsecurity AND relforcerowsecurity").fetchone()==(4,)
         rto=time.monotonic()-start
-        rpo=incident-backup_time
-        print(json.dumps({"tables":len(expected),"integrity":"match","backup_sha256":hashlib.sha256(encrypted).hexdigest(),"rto_s":rto,"snapshot_age_s":rpo}))
+        rpo=incident-marker_committed
+        print(json.dumps({"tables":len(expected),"integrity":"match","backup_sha256":hashlib.sha256(encrypted).hexdigest(),"rto_s":rto,"marker_rpo_s":rpo,"snapshot_age_s":incident-backup_time}))
         assert rto<=14400 and rpo<=86400
 if __name__=="__main__":main()
