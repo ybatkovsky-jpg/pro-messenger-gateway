@@ -1,4 +1,4 @@
-import os
+﻿import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 24]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 29]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,16 +71,16 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 24
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 29
 
 def test_rollback_and_checksum(db,tmp_path):
-    p=tmp_path/"025_failure.sql"
+    p=tmp_path/"028_failure.sql"
     p.write_text("CREATE TABLE rollback_probe(id int); SELECT 1/0;")
     with pytest.raises(psycopg.Error):
         migrate(db[0],tmp_path)
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT to_regclass('rollback_probe')").fetchone()[0] is None
-        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='025_failure.sql'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM schema_history WHERE version='028_failure.sql'").fetchone()[0]==0
     p.unlink()
     (tmp_path/"001_core.sql").write_text("SELECT 1;")
     with pytest.raises(RuntimeError,match="checksum"):
@@ -2807,11 +2807,21 @@ def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
             headers={"Origin":"https://testserver","X-CSRF-Token":client.cookies.get("__Host-gateway_csrf")}
             def post(path,data):return client.post("/api/v1/ui/"+path,json=data,headers=headers)
             allowed=role in ("owner","admin") or assigned
+            ai_allowed=allowed or role=="auditor"
+            assert client.get("/api/v1/ui/ai/"+str(account)+"/drafts").status_code==(200 if ai_allowed else 403)
+            if role=="operator":
+                assert client.get("/api/v1/ui/ai/"+str(uuid4())+"/drafts").status_code==403
+            for op,data in (("approve",{"body_hash":"0"*64,"request_key":str(uuid4())}),("reject",{"body_hash":"0"*64,"request_key":str(uuid4())}),("edit",{"body":"test"}),("handoff",{"enabled":"true"}),("opt-out",{"enabled":"true"})):
+                assert post("ai/"+str(account)+"/"+str(uuid4())+"/"+op,data).status_code==(409 if allowed else 403)
             response=post("dialogs/"+str(conv)+"/messages",{"body":"matrix reply","request_key":str(uuid4())})
             assert response.status_code==(202 if allowed else 403 if role=="auditor" else 404)
             assert post("dialogs/"+str(uuid4())+"/messages",{"body":"foreign","request_key":str(uuid4())}).status_code==(403 if role=="auditor" else 404)
+            with tenant_transaction(pool,t) as conn:
+                before_replay=conn.execute("SELECT to_jsonb(o) FROM outbox o WHERE tenant_id=%s ORDER BY message_id",(t,)).fetchall()
             assert post("queues/outbox/"+str(mid)+"/replay-preview",{}).status_code==(409 if role in ("owner","admin") else 403)
             assert post("queues/outbox/"+str(mid)+"/replay",{"confirmation":"invalid","request_key":str(uuid4()),"reason_code":"retry"}).status_code==(409 if role in ("owner","admin") else 403)
+            with tenant_transaction(pool,t) as conn:
+                assert conn.execute("SELECT to_jsonb(o) FROM outbox o WHERE tenant_id=%s ORDER BY message_id",(t,)).fetchall()==before_replay
             assert post("accounts/telegram",{"token":"invalid","request_key":str(uuid4())}).status_code==(503 if role in ("owner","admin") else 403)
             assert post("accounts/"+str(account)+"/revoke",{"confirmation":"revoke","request_key":str(uuid4())}).status_code==(200 if role in ("owner","admin") else 403)
     with psycopg.connect(db[0]) as conn:
@@ -2949,7 +2959,7 @@ def test_max_concurrent_claim_finish(db):
 
 def test_ai_budget_draft_only(db):
     from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
-    from backend.ai_boundary import read_tool
+    from backend.ai_boundary import read_tool,SAFE_DRAFT
     t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
     with psycopg.connect(db[0]) as conn:
         conn.execute("INSERT INTO tenant VALUES (%s,'AI test')",(t,))
@@ -3017,6 +3027,16 @@ def test_ai_review_http(db,delivery_case):
         conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
         conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
         provision(conn,owner,name,"long-test-password")
+    other_t,other_user,other_account,other_conv=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'Foreign AI')",(other_t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(other_user,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(other_t,other_user))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','987')",(other_t,other_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'987')",(other_t,other_account,other_conv))
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(other_t,))
+    other_run,_=start_run(pool,other_user,other_t,other_account,other_conv,uuid4())
+    other_draft=mock_draft(pool,other_user,other_t,other_account,other_run,MockProvider())
     run,_=start_run(pool,owner,t,account,conv,uuid4())
     draft=mock_draft(pool,owner,t,account,run,MockProvider())
     with tenant_transaction(pool,t) as conn:
@@ -3027,8 +3047,24 @@ def test_ai_review_http(db,delivery_case):
         with TestClient(app,base_url="https://testserver") as client:
             assert client.get("/login").status_code==200
             assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            for name in ("__Host-gateway_session","__Host-gateway_csrf"):
+                cookie=next(c for c in client.cookies.jar if c.name==name)
+                assert cookie.secure and cookie.path=="/" and not cookie.domain_specified
+                assert cookie.get_nonstandard_attr("SameSite").lower()=="strict"
+                if name=="__Host-gateway_session":assert cookie.has_nonstandard_attr("HttpOnly")
             csrf=client.cookies.get("__Host-gateway_csrf")
             headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
+            foreign_base="/api/v1/ui/ai/"+str(other_account)+"/"
+            response=client.get(foreign_base+"drafts")
+            assert response.status_code in (200,403)
+            assert str(other_draft) not in response.text
+            for op,obj,data in (("approve",other_draft,{"body_hash":"0"*64,"request_key":str(uuid4())}),("reject",other_draft,{"body_hash":"0"*64,"request_key":str(uuid4())}),("edit",other_draft,{"body":"foreign edit"}),("handoff",other_conv,{"enabled":"true"}),("opt-out",other_conv,{"enabled":"true"})):
+                assert client.post(foreign_base+str(obj)+"/"+op,json=data,headers=headers).status_code in (403,409)
+            with tenant_transaction(pool,other_t) as conn:
+                assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(other_t,)).fetchone()==(0,)
+                assert conn.execute("SELECT count(*) FROM ai_draft WHERE tenant_id=%s",(other_t,)).fetchone()==(1,)
+                assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(other_t,)).fetchone()==(0,)
+                assert conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s",(other_t,)).fetchone()==(False,False)
             base="/ui/ai/"+str(account)+"/"
             assert client.get("/ui/ai?account="+str(account)).status_code==200
             assert str(draft) in client.get("/ui/ai?account="+str(account)).text
@@ -3045,5 +3081,1089 @@ def test_ai_review_http(db,delivery_case):
             assert client.post(path,data={**data,"csrf":csrf},headers=headers,follow_redirects=False).status_code==303
             assert client.post("/api/v1"+path,json=data,headers=headers).status_code==200
             assert client.post("/api/v1"+base+str(draft)+"/reject",json=data,headers=headers).status_code==409
+            run2,_=start_run(pool,owner,t,account,conv,uuid4())
+            draft2=mock_draft(pool,owner,t,account,run2,MockProvider())
+            assert client.post("/api/v1"+base+str(draft2)+"/edit",json={"body":"edited synthetic reply"},headers=headers).status_code==201
+            with tenant_transaction(pool,t) as conn:
+                edited,edited_hash=conn.execute("SELECT id,body_hash FROM ai_draft WHERE tenant_id=%s AND run_id=%s AND version=2",(t,run2)).fetchone()
+                old_hash=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft2)).fetchone()[0]
+            assert client.post("/api/v1"+base+str(draft2)+"/approve",json={"body_hash":old_hash,"request_key":str(uuid4())},headers=headers).status_code==409
+            reject_data={"body_hash":edited_hash,"request_key":str(uuid4())}
+            assert client.post("/api/v1"+base+str(edited)+"/reject",json=reject_data,headers=headers).status_code==200
+            assert client.post("/api/v1"+base+str(edited)+"/reject",json=reject_data,headers=headers).status_code==200
+            assert client.post("/api/v1"+base+str(edited)+"/approve",json={"body_hash":edited_hash,"request_key":str(uuid4())},headers=headers).status_code==409
+            with tenant_transaction(pool,t) as conn:
+                assert conn.execute("SELECT decision,message_id FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,edited)).fetchone()==("rejected",None)
+
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+1
+
+
+def test_browser_perimeter_spoofing(db,delivery_case):
+    from backend.main import create_app
+    from fastapi.testclient import TestClient
+    case,_=delivery_case
+    pool=case[0]
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login",headers={"Host":"evil.invalid","X-Forwarded-Host":"testserver"}).status_code==400
+            assert client.get("/login").status_code==200
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            response=client.post("/session/login",data={"login":"missing","password":"invalid","csrf":csrf},headers={"Origin":"https://evil.invalid","Forwarded":"host=testserver;proto=https","X-Forwarded-Host":"testserver","X-Forwarded-Proto":"https"})
+            assert response.status_code==403
+            assert client.cookies.get("__Host-gateway_csrf")==csrf
+
+
+def test_browser_http_logout_switch_race(db,delivery_case):
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from fastapi.testclient import TestClient
+    from threading import Barrier
+    case,_=delivery_case
+    pool,t,foreign,owner,*_=case
+    name="http-race-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            client.get("/login")
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            token=client.cookies.get("__Host-gateway_session")
+            csrf=client.cookies.get("__Host-gateway_csrf")
+        headers={"Origin":"https://testserver","Cookie":"__Host-gateway_session="+token+"; __Host-gateway_csrf="+csrf}
+        barrier=Barrier(2)
+        def request(path,data):
+            with TestClient(app,base_url="https://testserver") as client:
+                barrier.wait(timeout=10)
+                return client.post(path,data=data,headers=headers,follow_redirects=False).status_code
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            a=ex.submit(request,"/session/logout",{"csrf":csrf})
+            b=ex.submit(request,"/session/tenant",{"csrf":csrf,"tenant_id":str(t)})
+            assert sorted([a.result(timeout=20),b.result(timeout=20)])==[303,403]
+        with TestClient(app,base_url="https://testserver") as client:
+            response=client.get("/ui",headers=headers,follow_redirects=False)
+            assert response.status_code==303 and response.headers["location"]=="/login"
+
+
+def test_max_actual_http_rate(db):
+    import time
+    import httpx
+    from threading import Lock
+    from backend.credentials import Keyring,store
+    from backend.auth import reactive_reply
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_worker import work_max_once
+    t,account,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX rate')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','99')",(t,account))
+        chats=[uuid4() for _ in range(32)]
+        for n,chat in enumerate(chats,1):
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,chat,str(n)))
+    service=service_identity(db,t)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    starts=[]
+    guard=Lock()
+    def handler(req):
+        with guard:
+            starts.append((time.monotonic_ns(),req.url.params["chat_id"]))
+            n=len(starts)
+        assert req.url.host=="platform-api2.max.ru"
+        return httpx.Response(200,json={"message":{"body":{"mid":"rate."+str(n)}}})
+    client=MaxClient(httpx.MockTransport(handler))
+    with ConnectionPool(db[1],min_size=2,max_size=8) as pool:
+        store(pool,owner,t,account,"max",ring,b"test-token")
+        for chat in chats+[chats[0]]*3:
+            reactive_reply(pool,owner,t,account,chat,"rate test",uuid4())
+        deadline=time.monotonic()+90
+        def drain():
+            while time.monotonic()<deadline:
+                work_max_once(pool,service,t,ring,client)
+                with tenant_transaction(pool,t) as conn:
+                    remaining=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status IN ('pending','processing')",(t,)).fetchone()[0]
+                if not remaining:return
+                time.sleep(.05)
+            pytest.fail("MAX drain deadline")
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futures=[ex.submit(drain) for _ in range(4)]
+            for future in futures:future.result(timeout=100)
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*),count(DISTINCT provider_message_id),max(attempts) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(35,35,1)
+    assert len(starts)==35
+    for stamp,chat in starts:
+        window=[c for ts,c in starts if stamp<=ts<stamp+1_000_000_000]
+        assert len(window)<=30
+        assert window.count(chat)<=2
+
+
+def test_ai_context_and_control_fences(db,delivery_case,monkeypatch):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    from backend.ai_review import review,set_control,edit_draft
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    for flag in ("opt_out","handoff"):
+        set_control(pool,owner,t,account,conv,**{flag:True})
+        with pytest.raises(AgentDenied):read_tool(pool,owner,t,account,run,"current_conversation",{})
+        set_control(pool,owner,t,account,conv,**{flag:False})
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT tool_calls FROM ai_run WHERE tenant_id=%s AND id=%s",(t,run)).fetchone()==(0,)
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,draft,"bad\x00text")
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'new context')",(t,account,conv,uuid4(),str(uuid4())))
+    with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==before
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with tenant_transaction(pool,t) as conn:
+            conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    monkeypatch.setattr(MockProvider,"draft",lambda self:{"action":"handoff","body":None})
+    assert mock_draft(pool,owner,t,account,run,MockProvider()) is None
+    with pytest.raises(AgentDenied):start_run(pool,owner,t,account,conv,uuid4())
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s",(t,account,conv)).fetchone()==(True,)
+
+
+def test_credential_privacy_canary(db,delivery_case,caplog):
+    from backend.credentials import store,load,Keyring,CredentialError
+    from backend.audit import read
+    case,_=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    marker="SECRET-CANARY-"+uuid4().hex
+    store(pool,owner,t,account,"telegram",ring,marker.encode())
+    assert load(pool,service,t,account,"telegram",ring)==marker.encode()
+    wrong=Keyring({ring.current:secrets.token_bytes(32)},ring.current)
+    with pytest.raises(CredentialError) as err:
+        load(pool,service,t,account,"telegram",wrong)
+    with tenant_transaction(pool,t) as conn:
+        row=conn.execute("SELECT nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()
+        assert marker.encode() not in bytes(row[0])+bytes(row[1])
+    assert marker not in str(err.value)
+    assert marker not in repr(read(pool,owner,t))
+    assert marker not in caplog.text
+
+
+def _max_dispatch_process(dsn,tenant,account,barrier,results):
+    import time
+    from backend.connectors.max_worker import dispatch_boundary
+    with ConnectionPool(dsn,min_size=1,max_size=2) as pool:
+        barrier.wait(timeout=30)
+        for _ in range(3):
+            with dispatch_boundary(pool,tenant,account):
+                results.put(time.monotonic_ns())
+
+
+def test_max_dispatch_multiprocess(db):
+    """Independent processes and PG sessions; dispatch boundary only."""
+    import multiprocessing
+    ctx=multiprocessing.get_context("spawn")
+    barrier=ctx.Barrier(3)
+    results=ctx.Queue()
+    tenant,account=uuid4(),uuid4()
+    workers=[ctx.Process(target=_max_dispatch_process,args=(db[1],tenant,account,barrier,results)) for _ in range(3)]
+    try:
+        for worker in workers:worker.start()
+        stamps=sorted(results.get(timeout=60) for _ in range(9))
+        for worker in workers:
+            worker.join(timeout=15)
+            assert worker.exitcode==0
+        for stamp in stamps:
+            assert sum(stamp<=x<stamp+1_000_000_000 for x in stamps)<=2
+    finally:
+        for worker in workers:
+            if worker.is_alive():worker.terminate()
+            if worker.pid is not None:worker.join(timeout=10)
+        results.close()
+
+
+def _max_http_process(admin_dsn,runtime_dsn,tenant,account,service,keyring,barrier,results,delay):
+    import time, traceback, uuid
+    import httpx, psycopg
+    from psycopg_pool import ConnectionPool
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_worker import work_max_once
+    import backend.connectors.max_worker as max_worker
+    observed=[]
+    try:
+        original_load=max_worker.load
+        def slow_load(*args,**kwargs):
+            # Deliberate pre-dispatch delay: workers ready to send at the same moment
+            # must still be paced at the actual mock HTTP invocation.
+            time.sleep(delay)
+            return original_load(*args,**kwargs)
+        max_worker.load=slow_load
+        def handler(req):
+            observed.append((time.monotonic_ns(),req.url.params["chat_id"]))
+            assert req.url.host=="platform-api2.max.ru"
+            return httpx.Response(200,json={"message":{"body":{"mid":"mp."+uuid.uuid4().hex}}})
+        client=MaxClient(httpx.MockTransport(handler))
+        with ConnectionPool(runtime_dsn,min_size=2,max_size=4) as pool, \
+                psycopg.connect(admin_dsn,autocommit=True) as admin:
+            barrier.wait(timeout=60)
+            deadline=time.monotonic()+150
+            while time.monotonic()<deadline:
+                did=work_max_once(pool,service,tenant,keyring,client)
+                remaining=admin.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status IN ('pending','processing')",(tenant,)).fetchone()[0]
+                if not remaining:break
+                if not did:time.sleep(0.02)
+            else:raise RuntimeError("MAX drain deadline")
+        results.put(("ok",observed))
+    except BaseException:
+        results.put(("error",traceback.format_exc()))
+
+
+def test_max_actual_http_multiprocess(db):
+    """Four independent OS processes drive work_max_once against a mock transport."""
+    import multiprocessing
+    from backend.credentials import Keyring,store
+    from backend.auth import reactive_reply
+    t,account,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX multiprocess rate')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','98')",(t,account))
+        chats=[uuid4() for _ in range(32)]
+        for n,chat in enumerate(chats,1):
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,chat,str(1000000000+n)))
+    service=service_identity(db,t)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    with ConnectionPool(db[1],min_size=2,max_size=8) as pool:
+        store(pool,owner,t,account,"max",ring,b"test-token")
+        for chat in chats+[chats[0]]*3:
+            reactive_reply(pool,owner,t,account,chat,"multiprocess rate test",uuid4())
+    ctx=multiprocessing.get_context("spawn")
+    barrier=ctx.Barrier(4)
+    results=ctx.Queue()
+    delays=[0.0,0.15,0.35,0.45]
+    workers=[ctx.Process(target=_max_http_process,args=(db[0],db[1],t,account,service,ring,barrier,results,delays[i])) for i in range(4)]
+    starts=[]
+    try:
+        for worker in workers:worker.start()
+        for _ in workers:
+            kind,payload=results.get(timeout=180)
+            assert kind=="ok",payload
+            starts.extend(payload)
+        for worker in workers:
+            worker.join(timeout=30)
+            assert worker.exitcode==0
+    finally:
+        for worker in workers:
+            if worker.is_alive():worker.terminate()
+            if worker.pid is not None:worker.join(timeout=10)
+        results.close()
+    assert len(starts)==35
+    for stamp,chat in starts:
+        window=[c for ts,c in starts if stamp<=ts<stamp+1_000_000_000]
+        assert len(window)<=30
+        assert window.count(chat)<=2
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*),count(DISTINCT provider_message_id),max(attempts) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(35,35,1)
+
+
+def test_ai_global_account_kill_switches(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    from backend.ai_review import review,edit_draft
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    try:
+        with psycopg.connect(db[0]) as conn:
+            conn.execute("UPDATE ai_global_control SET enabled=false")
+        with pytest.raises(AgentDenied):read_tool(pool,owner,t,account,run,"current_conversation",{})
+        with pytest.raises(AgentDenied):mock_draft(pool,owner,t,account,run,MockProvider())
+    finally:
+        with psycopg.connect(db[0]) as conn:conn.execute("UPDATE ai_global_control SET enabled=true")
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with psycopg.connect(db[0]) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        conn.execute("INSERT INTO ai_account_control VALUES (%s,%s,false)",(t,account))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()
+    with pytest.raises(AgentDenied):start_run(pool,owner,t,account,conv,uuid4())
+    with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,draft,"edited")
+    with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==before
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action IN ('ai.start','ai.draft') AND result='success'",(t,)).fetchone()==(2,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action IN ('ai.start','ai.draft') AND result='denied'",(t,)).fetchone()==(2,)
+    with tenant_transaction(pool,t) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("UPDATE ai_global_control SET enabled=true")
+
+
+def test_ai_concurrent_review_single_decision(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    barrier=Barrier(2)
+    def decide(decision):
+        barrier.wait(timeout=10)
+        try:
+            review(pool,owner,t,account,draft,digest,uuid4(),decision)
+            return decision
+        except AgentDenied:return "denied"
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        a=ex.submit(decide,"approved")
+        b=ex.submit(decide,"rejected")
+        outcomes=[a.result(timeout=20),b.result(timeout=20)]
+    assert outcomes.count("denied")==1
+    winner=next(x for x in outcomes if x!="denied")
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT decision FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchall()==[(winner,)]
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+int(winner=="approved")
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s AND result='success'",(t,draft)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s AND result='denied'",(t,draft)).fetchone()==(1,)
+
+
+def test_ai_pending_reply_cancel_on_opt_out(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review,set_control
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    reply,created=review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    assert created
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("pending",)
+    assert set_control(pool,owner,t,account,conv,opt_out=True)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed","ai conversation blocked")
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='queue.process' AND target_id=%s",(t,reply)).fetchone()==(1,)
+    assert set_control(pool,owner,t,account,conv,opt_out=False)
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed",)
+
+
+def test_ai_concurrent_ingress_blocks_stale_approval(db,delivery_case):
+    """An uncommitted inbound message holds the conversation lock and bumps the revision."""
+    import time
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    inbound=psycopg.connect(db[0])
+    try:
+        inbound.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'racing context')",
+            (t,account,conv,uuid4(),str(uuid4())))
+        def approve():
+            try:return ("approved",review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0])
+            except AgentDenied as exc:return ("denied",str(exc))
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            future=ex.submit(approve)
+            time.sleep(0.5)
+            assert not future.done(),"approval must wait for the uncommitted conversation revision"
+            inbound.commit()
+            outcome=future.result(timeout=20)
+        assert outcome==("denied","stale conversation context"),outcome
+    finally:
+        inbound.close()
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(0,)
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before
+        assert conn.execute("SELECT inbound_revision FROM conversation WHERE tenant_id=%s AND id=%s",(t,conv)).fetchone()[0]>=1
+
+
+def test_ai_concurrent_approve_vs_revoke(db,delivery_case):
+    """Approval and account revoke race: approved replies must never remain pending."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review
+    from backend.account_lifecycle import revoke_account
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    outcomes=[]
+    for n in range(6):
+        with psycopg.connect(db[0]) as conn:
+            account=uuid4()
+            conv=uuid4()
+            conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram',%s)",(t,account,uuid4().hex))
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,conv,uuid4().hex))
+        run,_=start_run(pool,owner,t,account,conv,uuid4())
+        draft=mock_draft(pool,owner,t,account,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        barrier=Barrier(2)
+        def approve():
+            barrier.wait(timeout=10)
+            try:return ("approved",review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0])
+            except AgentDenied as exc:return ("denied",str(exc))
+        def revoke():
+            barrier.wait(timeout=10)
+            try:return ("revoked",revoke_account(pool,owner,t,account,uuid4()))
+            except Exception as exc:return ("error",repr(exc))
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            a=ex.submit(approve)
+            r=ex.submit(revoke)
+            approval,revocation=a.result(timeout=30),r.result(timeout=30)
+        assert approval[0] in ("approved","denied"),approval
+        assert revocation==("revoked",True),revocation
+        outcomes.append(approval[0])
+        with psycopg.connect(db[0]) as conn:
+            reviews=conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()[0]
+            if approval[0]=="approved":
+                assert reviews==1
+                status=conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,approval[1])).fetchone()
+                assert status in (("failed",),("uncertain",)),(approval,status)
+            else:
+                assert reviews==0
+                assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id IN (SELECT message_id FROM ai_review WHERE tenant_id=%s AND message_id IS NOT NULL AND draft_id=%s)",(t,t,draft)).fetchone()==(0,)
+                assert approval[1]=="draft unavailable" or approval[1]=="agent disabled",approval
+
+
+def test_ai_approve_inflight_revoke_cancels_pending(db,delivery_case):
+    """Review holds account share lock, then waits on the review advisory lock; revoke waits on the row."""
+    import time
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    from backend.account_lifecycle import revoke_account
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    holder=psycopg.connect(db[0])
+    try:
+        holder.execute("SELECT pg_advisory_xact_lock(718202609,hashtext(%s))",(str(t),))
+        def approve():
+            try:return ("approved",review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0])
+            except Exception as exc:return ("error",repr(exc))
+        def revoke():
+            try:return ("revoked",revoke_account(pool,owner,t,account,uuid4()))
+            except Exception as exc:return ("error",repr(exc))
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            a=ex.submit(approve)
+            time.sleep(0.4)
+            assert not a.done(),"review must block on the held review advisory lock"
+            r=ex.submit(revoke)
+            time.sleep(0.4)
+            assert not r.done(),"revoke must wait for the account row share lock held by review"
+            holder.commit()
+            approval=a.result(timeout=30)
+            revocation=r.result(timeout=30)
+        assert approval[0]=="approved",approval
+        assert revocation==("revoked",True),revocation
+        with psycopg.connect(db[0]) as conn:
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,approval[1])).fetchone()==("failed",)
+            assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='queue.process' AND target_id=%s AND result='failed'",(t,approval[1])).fetchone()==(1,)
+    finally:
+        holder.close()
+
+
+def test_ai_concurrent_approve_vs_opt_out(db,delivery_case):
+    """Opt-out racing approval: the winner is linearizable and no approved reply stays pending."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review,set_control
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    outcomes=[]
+    for n in range(6):
+        with psycopg.connect(db[0]) as conn:
+            conv=uuid4()
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,conv,uuid4().hex))
+        run,_=start_run(pool,owner,t,account,conv,uuid4())
+        draft=mock_draft(pool,owner,t,account,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        barrier=Barrier(2)
+        def approve():
+            barrier.wait(timeout=10)
+            try:return ("approved",review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0])
+            except AgentDenied as exc:return ("denied",str(exc))
+        def block():
+            barrier.wait(timeout=10)
+            try:return ("controlled",bool(set_control(pool,owner,t,account,conv,opt_out=True)))
+            except Exception as exc:return ("error",repr(exc))
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            a=ex.submit(approve)
+            c=ex.submit(block)
+            approval,control=a.result(timeout=30),c.result(timeout=30)
+        assert approval[0] in ("approved","denied"),approval
+        assert control==("controlled",True),control
+        outcomes.append(approval[0])
+        with psycopg.connect(db[0]) as conn:
+            if approval[0]=="approved":
+                status=conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,approval[1])).fetchone()
+                assert status==("failed",),(approval,status)
+                assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='queue.process' AND target_id=%s",(t,approval[1])).fetchone()==(1,)
+            else:
+                assert approval[1]=="conversation blocked",approval
+                assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id IN (SELECT message_id FROM ai_review WHERE tenant_id=%s AND message_id IS NOT NULL AND draft_id=%s)",(t,t,draft)).fetchone()==(0,)
+
+
+def test_privacy_tenant_deletion_ledger_and_isolation(db,delivery_case):
+    """Tenant erasure removes every tenant-owned row, preserves the survivor and the ledger."""
+    import json
+    from backend import privacy
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    other_t=uuid4()
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'privacy survivor')",(other_t,))
+        other_account,other_conv,other_mid=uuid4(),uuid4(),uuid4()
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','privacy-other')",(other_t,other_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'privacy-other')",(other_t,other_account,other_conv))
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound','privacy-other','survivor body')",(other_t,other_account,other_conv,other_mid))
+        before=privacy.tenant_table_counts(conn,t)
+        survivor=privacy.tenant_table_counts(conn,other_t)
+        assert len(before)>=8
+        assert {"tenant","channel_account","conversation","message","membership","audit_event","bitrix_installation","bitrix_line","bitrix_delivery"}<=set(before)
+        assert privacy.tenant_table_counts(conn,t)==before,"preview must not change anything"
+        preview=privacy.retention_preview(conn)
+        assert preview["auto_delete"] is False
+        assert set(preview["eligible"])=={"inbox_event","message","ai_draft","audit_event"}
+        assert all(isinstance(v,int) for v in preview["eligible"].values())
+        request_key=uuid4()
+        with conn.transaction():
+            result=privacy.delete_tenant(conn,t,request_key,"synthetic privacy deletion evidence")
+        assert result["already_recorded"] is False
+        assert result["counts"]==before and result["total_rows"]==sum(before.values())
+        assert privacy.tenant_table_counts(conn,t)=={}
+        assert privacy.tenant_table_counts(conn,other_t)==survivor
+        row=conn.execute("SELECT id,tenant_id,reason,counts,total_rows FROM privacy_deletion_ledger WHERE request_key=%s",(request_key,)).fetchone()
+        assert row[0]==result["ledger_id"] and row[1]==t and row[3]==before and row[4]==result["total_rows"]
+        replay=privacy.delete_tenant(conn,t,request_key,"synthetic privacy deletion evidence")
+        assert replay["already_recorded"] is True and replay["ledger_id"]==result["ledger_id"]
+        with pytest.raises(privacy.PrivacyError,match="another tenant"):
+            privacy.delete_tenant(conn,other_t,request_key,"conflict")
+        assert privacy.tenant_table_counts(conn,other_t)==survivor
+        for statement in ("UPDATE privacy_deletion_ledger SET reason='changed' WHERE request_key=%s",
+                          "DELETE FROM privacy_deletion_ledger WHERE request_key=%s"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege,match="append-only"):
+                with conn.transaction():
+                    conn.execute(statement,(request_key,))
+        exported=privacy.export_ledger(conn)
+        assert [e["request_key"] for e in exported if e["request_key"]==str(request_key)]==[str(request_key)]
+        json.dumps(exported)
+    with psycopg.connect(db[1]) as rconn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            rconn.execute("SELECT count(*) FROM privacy_deletion_ledger")
+        rconn.rollback()
+
+
+def test_privacy_reapply_ledger_after_simulated_restore(db):
+    """A restored pre-deletion database is erased again by replaying the external ledger."""
+    from backend import privacy
+    name="gateway_privacy_"+uuid4().hex
+    with psycopg.connect(DSN,autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            dsn=make_conninfo(DSN,dbname=name)
+            assert migrate(dsn,Path("migrations"))==29
+            t,account,conv,mid=uuid4(),uuid4(),uuid4(),uuid4()
+            with psycopg.connect(dsn,autocommit=True) as conn:
+                conn.execute("INSERT INTO tenant VALUES (%s,'restored backup')",(t,))
+                conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','restored')",(t,account))
+                conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'restored')",(t,account,conv))
+                conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound','restored','restored body')",(t,account,conv,mid))
+                before=privacy.tenant_table_counts(conn,t)
+                assert set(before)=={"tenant","channel_account","conversation","message"}
+                ledger_id,request_key=uuid4(),uuid4()
+                entries=[{"id":str(ledger_id),"tenant_id":str(t),"request_key":str(request_key),"reason":"reapply after restore","counts":{},"total_rows":0}]
+                with conn.transaction():
+                    results=privacy.reapply_ledger(conn,entries)
+                assert results[0]["already_recorded"] is False and results[0]["ledger_id"]==ledger_id
+                assert results[0]["counts"]==before
+                assert privacy.tenant_table_counts(conn,t)=={}
+                exported=privacy.export_ledger(conn)
+                assert exported[0]["id"]==str(ledger_id) and exported[0]["tenant_id"]==str(t)
+                with conn.transaction():
+                    again=privacy.reapply_ledger(conn,entries)
+                assert again[0]["already_recorded"] is True
+                assert len(privacy.export_ledger(conn))==1
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def test_privacy_canary_end_to_end_redaction(db,delivery_case,webhook_case,caplog):
+    """Synthetic PII/secret markers must not leak through errors, logs, audit or mock HTTP."""
+    import json
+    import logging
+    import httpx
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.credentials import Keyring,store,load,CredentialError
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.connectors.telegram_ingress import process_pending_telegram
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_worker import work_max_once
+    from backend.auth import send_message
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_boundary import read_tool,SAFE_DRAFT
+    from backend.ai_review import review,AgentDenied
+    from backend.provision_browser import provision
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    pool_w,tw,aw,userw,iw,secretw,payloadw,appw=webhook_case
+    pii="PII-CANARY-"+uuid4().hex
+    secret="SECRET-CANARY-"+uuid4().hex
+    bodies=[]
+    caplog.set_level(logging.DEBUG)
+    # 1. Telegram webhook: wrong secret is rejected without echoing either marker.
+    with TestClient(appw) as web:
+        bad=json.loads(json.dumps(payloadw))
+        bad["message"]["text"]=pii
+        response=web.post(f"/v1/webhooks/telegram/{iw}",json=bad,headers={"X-Telegram-Bot-Api-Secret-Token":secret})
+        bodies.append(response.text)
+        assert response.status_code==403 and pii not in response.text and secret not in response.text
+        response=web.post(f"/v1/webhooks/telegram/{iw}",json=bad,headers={"X-Telegram-Bot-Api-Secret-Token":secretw})
+        bodies.append(response.text)
+        assert response.status_code==200
+    assert process_pending_telegram(pool_w,userw,tw)
+    # 2. AI tools expose metadata only, never raw message text.
+    ai_user=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        tw_conv=conn.execute("SELECT id FROM conversation WHERE tenant_id=%s",(tw,)).fetchone()[0]
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(ai_user,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(tw,ai_user))
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(tw,))
+    run,_=start_run(pool_w,ai_user,tw,aw,tw_conv,uuid4())
+    assert pii not in json.dumps(read_tool(pool_w,ai_user,tw,aw,run,"current_conversation",{}))
+    draft=mock_draft(pool_w,ai_user,tw,aw,run,MockProvider())
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT body FROM ai_draft WHERE tenant_id=%s AND id=%s",(tw,draft)).fetchone()==(SAFE_DRAFT,)
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(tw,draft)).fetchone()[0]
+    with pytest.raises(AgentDenied) as denied:
+        review(pool_w,ai_user,tw,aw,draft,digest,uuid4(),"bogus "+pii)
+    assert pii not in str(denied.value)
+    # 3. Credential failures never echo plaintext; ciphertext has no marker.
+    token=("123:"+secret).encode()
+    store(pool,owner,t,account,"telegram",ring,token)
+    wrong=Keyring({ring.current:secrets.token_bytes(32)},ring.current)
+    with pytest.raises(CredentialError) as badkey:
+        load(pool,service,t,account,"telegram",wrong)
+    assert secret not in str(badkey.value)
+    with psycopg.connect(db[0]) as conn:
+        nonce,ciphertext=conn.execute("SELECT nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s AND provider='telegram'",(t,account)).fetchone()
+        assert secret.encode() not in bytes(nonce)+bytes(ciphertext)
+    # 4. Telegram and MAX mock HTTP errors echoing markers are never stored or logged.
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+    tg_mid=send_message(pool,owner,t,account,conv,"body "+pii,uuid4())
+    def telegram_error(request):
+        return httpx.Response(500,json={"ok":False,"description":secret+" "+pii})
+    assert work_telegram_once(pool,service,t,ring,TelegramClient(httpx.MockTransport(telegram_error)))
+    max_account,max_conv,max_mid=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','canary-max')",(t,max_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'777')",(t,max_account,max_conv))
+    store(pool,owner,t,max_account,"max",ring,secret.encode())
+    max_mid=send_message(pool,owner,t,max_account,max_conv,"body "+pii,uuid4())
+    def max_error(request):
+        assert request.url.host=="platform-api2.max.ru"
+        return httpx.Response(401,json={"error":secret,"detail":pii})
+    assert work_max_once(pool,service,t,ring,MaxClient(httpx.MockTransport(max_error)))
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,tg_mid)).fetchone()[0] in ("pending","uncertain")
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,max_mid)).fetchone()==("failed",)
+        for (error,) in conn.execute("SELECT last_error FROM outbox WHERE tenant_id=%s",(t,)).fetchall():
+            if error: assert pii not in error and secret not in error
+    # 5. Browser login errors are generic; responses/logs do not echo submitted values.
+    name="canary-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            for login,password in ((pii,secret),(name,secret)):
+                response=client.post("/session/login",data={"login":login,"password":password,"csrf":csrf},
+                                     headers={"Origin":"https://testserver"},follow_redirects=False)
+                bodies.append(response.text)
+                assert response.status_code==403 and pii not in response.text and secret not in response.text
+    # 6. Audit log rows and captured logs contain none of the canary values.
+    with psycopg.connect(db[0]) as conn:
+        for (row,) in conn.execute("SELECT row_to_json(a)::text FROM audit_event a WHERE tenant_id IN (%s,%s)",(t,tw)).fetchall():
+            assert pii not in row and secret not in row
+        for (row,) in conn.execute("SELECT row_to_json(a)::text FROM ai_control_audit a WHERE tenant_id IN (%s,%s)",(t,tw)).fetchall():
+            assert pii not in row and secret not in row
+    assert pii not in caplog.text and secret not in caplog.text
+    for body in bodies:
+        assert pii not in body and secret not in body
+
+
+def test_ai_admin_control_audit_and_pending_cancellation(db,delivery_case):
+    """Policy edit is audited by DB trigger; disabling cancels only pending AI replies."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        inserted=conn.execute("SELECT id,db_login,control_name,tenant_id,account_id,old_enabled,new_enabled,operation FROM ai_control_audit WHERE tenant_id=%s ORDER BY id DESC LIMIT 1",(t,)).fetchone()
+        assert inserted[1:]==("postgres","ai_policy",t,None,None,True,"INSERT"),inserted
+        before_count=conn.execute("SELECT count(*) FROM ai_control_audit").fetchone()[0]
+        conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+        assert conn.execute("SELECT count(*) FROM ai_control_audit").fetchone()[0]==before_count
+        conv2=uuid4()
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,conv2,uuid4().hex))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    reply,_=review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    run2,_=start_run(pool,owner,t,account,conv2,uuid4())
+    draft2=mock_draft(pool,owner,t,account,run2,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest2=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft2)).fetchone()[0]
+    reply2,_=review(pool,owner,t,account,draft2,digest2,uuid4(),"approved")
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("UPDATE outbox SET status='processing',lease_token=%s,lease_expires_at=now()+interval '5 minutes' WHERE tenant_id=%s AND message_id=%s",(uuid4(),t,reply2))
+        conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+        audit=conn.execute("SELECT id,old_enabled,new_enabled,operation FROM ai_control_audit WHERE tenant_id=%s ORDER BY id DESC LIMIT 1",(t,)).fetchone()
+        assert audit[1:]==(True,False,"UPDATE"),audit
+        assert conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed","ai administrative control disabled")
+        assert conn.execute("SELECT status,lease_token IS NOT NULL FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply2)).fetchone()==("processing",True)
+        assert conn.execute("SELECT audit_id,tenant_id,message_id FROM ai_control_cancellation WHERE tenant_id=%s",(t,)).fetchall()==[(audit[0],t,reply)]
+        conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed",)
+        assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+    for table in ("ai_control_audit","ai_control_cancellation"):
+        with psycopg.connect(db[1]) as rconn:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                rconn.execute("SELECT count(*) FROM "+table)
+            rconn.rollback()
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="append-only"):
+            conn.execute("UPDATE ai_control_audit SET new_enabled=false WHERE id=%s",(audit[0],))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="append-only"):
+            conn.execute("DELETE FROM ai_control_cancellation WHERE tenant_id=%s",(t,))
+
+
+def test_ai_admin_account_and_global_kill_switch_cancel_scoped_pending(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        second_account=uuid4()
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram',%s)",(t,second_account,uuid4().hex))
+    def pending_reply(acct):
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conv=uuid4()
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,acct,conv,uuid4().hex))
+        run,_=start_run(pool,owner,t,acct,conv,uuid4())
+        draft=mock_draft(pool,owner,t,acct,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        return review(pool,owner,t,acct,draft,digest,uuid4(),"approved")[0]
+    reply_a=pending_reply(account)
+    reply_b=pending_reply(second_account)
+    try:
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conn.execute("INSERT INTO ai_account_control(tenant_id,account_id,enabled) VALUES (%s,%s,false)",(t,account))
+            row=conn.execute("SELECT id,control_name,tenant_id,account_id,old_enabled,new_enabled,operation FROM ai_control_audit WHERE tenant_id=%s ORDER BY id DESC LIMIT 1",(t,)).fetchone()
+            assert row[1:]==("ai_account_control",t,account,None,False,"INSERT"),row
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply_a)).fetchone()==("failed",)
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply_b)).fetchone()==("pending",)
+            assert conn.execute("SELECT message_id FROM ai_control_cancellation WHERE tenant_id=%s ORDER BY message_id",(t,)).fetchall()==[(reply_a,)]
+            conn.execute("UPDATE ai_global_control SET enabled=false WHERE singleton")
+            grow=conn.execute("SELECT id,control_name,tenant_id,account_id,old_enabled,new_enabled,operation FROM ai_control_audit ORDER BY id DESC LIMIT 1").fetchone()
+            assert grow[1:]==("ai_global_control",None,None,True,False,"UPDATE"),grow
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply_b)).fetchone()==("failed",)
+            assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s AND audit_id=%s AND message_id=%s",(t,grow[0],reply_b)).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s AND audit_id=%s",(t,grow[0])).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s",(t,)).fetchone()==(2,)
+    finally:
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conn.execute("UPDATE ai_global_control SET enabled=true WHERE singleton")
+            conn.execute("DELETE FROM ai_account_control WHERE tenant_id=%s AND account_id=%s",(t,account))
+
+
+def test_ai_denied_operations_leave_durable_audit(db,delivery_case,monkeypatch,caplog):
+    """AgentDenied is audited after rollback, does not change domain state and is not masked."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    from backend.ai_review import review,set_control,edit_draft
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        before_outbox=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    def denied(action,target):
+        with psycopg.connect(db[0]) as conn:
+            return conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action=%s AND target_id=%s AND result='denied'",(t,action,target)).fetchone()[0]
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with pytest.raises(AgentDenied):mock_draft(pool,owner,t,account,run,MockProvider())
+    assert denied("ai.draft",run)==1
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    with pytest.raises(AgentDenied,match="invalid decision"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"bogus")
+    assert denied("ai.review",draft)==1
+    # opt-out blocks start_run, read_tool and review; each denial is recorded after rollback.
+    assert set_control(pool,owner,t,account,conv,opt_out=True)
+    with pytest.raises(AgentDenied,match="conversation blocked"):
+        start_run(pool,owner,t,account,conv,uuid4())
+    assert denied("ai.start",conv)==1
+    assert set_control(pool,owner,t,account,conv,opt_out=False)
+    run2,_=start_run(pool,owner,t,account,conv,uuid4())
+    assert set_control(pool,owner,t,account,conv,opt_out=True)
+    with pytest.raises(AgentDenied,match="conversation blocked"):
+        read_tool(pool,owner,t,account,run2,"current_conversation",{})
+    assert denied("ai.tool",run2)==1
+    with pytest.raises(AgentDenied,match="conversation blocked"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    assert denied("ai.review",draft)==2
+    assert set_control(pool,owner,t,account,conv,opt_out=False)
+    with pytest.raises(AgentDenied,match="invalid draft"):
+        edit_draft(pool,owner,t,account,draft,"bad\x00")
+    assert denied("ai.edit",draft)==1
+    ghost=uuid4()
+    with pytest.raises(AgentDenied,match="conversation unavailable"):
+        set_control(pool,owner,t,account,ghost,opt_out=True)
+    assert denied("ai.control",ghost)==1
+    # kill switch denial
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO ai_account_control(tenant_id,account_id,enabled) VALUES (%s,%s,false)",(t,account))
+    try:
+        with pytest.raises(AgentDenied,match="agent disabled"):
+            review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+        assert denied("ai.review",draft)==3
+    finally:
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conn.execute("DELETE FROM ai_account_control WHERE tenant_id=%s AND account_id=%s",(t,account))
+    # stale conversation context denial
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'newer context')",(t,account,conv,uuid4(),str(uuid4())))
+    with pytest.raises(AgentDenied,match="stale conversation context"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    assert denied("ai.review",draft)==4
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before_outbox
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(0,)
+    # audit persistence failure must not mask the original AgentDenied
+    import backend.audit as audit_module
+    def boom(*args,**kwargs):raise RuntimeError("audit unavailable")
+    monkeypatch.setattr(audit_module,"_append",boom)
+    before=denied("ai.review",draft)
+    with pytest.raises(AgentDenied,match="invalid decision"):
+        review(pool,owner,t,account,draft,digest,uuid4(),"bogus-again")
+    assert before==denied("ai.review",draft)==4
+
+
+def test_ai_review_http_denies_stale_context_and_revoked_account(db,delivery_case):
+    """HTTP approve is rejected for stale context and after account revoke, with no outbox."""
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from fastapi.testclient import TestClient
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    name="ai-http-deny-"+owner.hex
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        provision(conn,owner,name,"long-test-password")
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'new context')",(t,account,conv,uuid4(),str(uuid4())))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+        conv2=uuid4()
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,conv2,uuid4().hex))
+    run2,_=start_run(pool,owner,t,account,conv2,uuid4())
+    draft2=mock_draft(pool,owner,t,account,run2,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest2=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft2)).fetchone()[0]
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
+            base="/api/v1/ui/ai/"+str(account)+"/"
+            response=client.post(base+str(draft)+"/approve",json={"body_hash":digest,"request_key":str(uuid4())},headers=headers)
+            assert response.status_code==409
+            response=client.post("/api/v1/ui/accounts/"+str(account)+"/revoke",json={"request_key":str(uuid4()),"confirmation":"revoke"},headers=headers)
+            assert response.status_code==200
+            response=client.post(base+str(draft2)+"/approve",json={"body_hash":digest2,"request_key":str(uuid4())},headers=headers)
+            assert response.status_code in (403,409)
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND result='denied'",(t,)).fetchone()[0]>=2
+        assert conn.execute("SELECT active FROM channel_account WHERE tenant_id=%s AND id=%s",(t,account)).fetchone()==(False,)
+
+
+def test_ai_concurrent_approve_vs_admin_policy_disable(db,delivery_case):
+    """Approval racing an administrative policy disable must never leave a pending reply."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    outcomes=[]
+    for n in range(6):
+        run,_=start_run(pool,owner,t,account,conv,uuid4())
+        draft=mock_draft(pool,owner,t,account,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        barrier=Barrier(2)
+        def approve():
+            barrier.wait(timeout=10)
+            try:return ("approved",review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0])
+            except AgentDenied as exc:return ("denied",str(exc))
+            except Exception as exc:return ("error",repr(exc))
+        def disable():
+            barrier.wait(timeout=10)
+            try:
+                with psycopg.connect(db[0],autocommit=True) as conn:
+                    conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+                return ("disabled",True)
+            except Exception as exc:return ("error",repr(exc))
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                a=ex.submit(approve)
+                d=ex.submit(disable)
+                approval,disabled=a.result(timeout=30),d.result(timeout=30)
+            assert approval[0] in ("approved","denied"),approval
+            assert disabled==("disabled",True),disabled
+            outcomes.append(approval[0])
+            with psycopg.connect(db[0]) as conn:
+                if approval[0]=="approved":
+                    row=conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,approval[1])).fetchone()
+                    assert row==("failed","ai administrative control disabled"),(approval,row)
+                    assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(1,)
+                else:
+                    assert approval[1]=="agent disabled",approval
+                    assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchone()==(0,)
+                    assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id IN (SELECT message_id FROM ai_review WHERE tenant_id=%s AND draft_id=%s AND message_id IS NOT NULL)",(t,t,draft)).fetchone()==(0,)
+        finally:
+            with psycopg.connect(db[0],autocommit=True) as conn:
+                conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+    assert set(outcomes)<={"approved","denied"}
+
+
+def test_ai_worker_claim_vs_admin_policy_disable(db,delivery_case):
+    """Disable before claim prevents HTTP; a claimed in-flight send completes and is not cancelled."""
+    import time
+    import httpx
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    from backend.credentials import store
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    store(pool,owner,t,account,"telegram",ring,("123:"+secrets.token_hex(16)).encode())
+    def make_reply():
+        run,_=start_run(pool,owner,t,account,conv,uuid4())
+        draft=mock_draft(pool,owner,t,account,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        return review(pool,owner,t,account,draft,digest,uuid4(),"approved")[0]
+    # Disable first: the pending AI reply is cancelled and the worker makes no HTTP call.
+    reply=make_reply()
+    calls=[]
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+    def forbidden(request):
+        calls.append(request)
+        return httpx.Response(200,json={"ok":True,"result":{"message_id":1}})
+    assert work_telegram_once(pool,service,t,ring,TelegramClient(httpx.MockTransport(forbidden))) is False
+    assert calls==[]
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed","ai administrative control disabled")
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+    outcomes=[]
+    for n in range(6):
+        reply=make_reply()
+        barrier=Barrier(2)
+        called=[]
+        def handler(request):
+            called.append(request)
+            time.sleep(0.12)
+            return httpx.Response(200,json={"ok":True,"result":{"message_id":7000+n}})
+        def worker():
+            barrier.wait(timeout=10)
+            try:return ("worker",work_telegram_once(pool,service,t,ring,TelegramClient(httpx.MockTransport(handler))))
+            except Exception as exc:return ("error",repr(exc))
+        def disable():
+            barrier.wait(timeout=10)
+            try:
+                with psycopg.connect(db[0],autocommit=True) as conn:
+                    conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+                return ("disabled",True)
+            except Exception as exc:return ("error",repr(exc))
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                w=ex.submit(worker)
+                d=ex.submit(disable)
+                w,d=w.result(timeout=30),d.result(timeout=30)
+            assert w[0]!="error" and d==("disabled",True),(w,d)
+            with psycopg.connect(db[0]) as conn:
+                row=conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()
+                cancels=conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()[0]
+            if called:
+                assert row[0]=="accepted",(w,row)
+                assert cancels==0
+                outcomes.append("sent")
+            else:
+                assert row==("failed","ai administrative control disabled"),row
+                assert cancels==1,(row,cancels)
+                outcomes.append("cancelled")
+        finally:
+            with psycopg.connect(db[0],autocommit=True) as conn:
+                conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+    assert len(outcomes)==6

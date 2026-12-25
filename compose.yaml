@@ -1,0 +1,18 @@
+services:
+  gateway:
+    build:
+      context: .
+      args:
+        PYTHON_BASE: ${PYTHON_BASE:?Set verified python image digest}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:18080:8000"
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    restart: "no"
