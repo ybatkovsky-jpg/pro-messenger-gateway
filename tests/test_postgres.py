@@ -2816,8 +2816,12 @@ def test_real_browser_mutation_roles(db,delivery_case,role,assigned):
             response=post("dialogs/"+str(conv)+"/messages",{"body":"matrix reply","request_key":str(uuid4())})
             assert response.status_code==(202 if allowed else 403 if role=="auditor" else 404)
             assert post("dialogs/"+str(uuid4())+"/messages",{"body":"foreign","request_key":str(uuid4())}).status_code==(403 if role=="auditor" else 404)
+            with tenant_transaction(pool,t) as conn:
+                before_replay=conn.execute("SELECT to_jsonb(o) FROM outbox o WHERE tenant_id=%s ORDER BY message_id",(t,)).fetchall()
             assert post("queues/outbox/"+str(mid)+"/replay-preview",{}).status_code==(409 if role in ("owner","admin") else 403)
             assert post("queues/outbox/"+str(mid)+"/replay",{"confirmation":"invalid","request_key":str(uuid4()),"reason_code":"retry"}).status_code==(409 if role in ("owner","admin") else 403)
+            with tenant_transaction(pool,t) as conn:
+                assert conn.execute("SELECT to_jsonb(o) FROM outbox o WHERE tenant_id=%s ORDER BY message_id",(t,)).fetchall()==before_replay
             assert post("accounts/telegram",{"token":"invalid","request_key":str(uuid4())}).status_code==(503 if role in ("owner","admin") else 403)
             assert post("accounts/"+str(account)+"/revoke",{"confirmation":"revoke","request_key":str(uuid4())}).status_code==(200 if role in ("owner","admin") else 403)
     with psycopg.connect(db[0]) as conn:
@@ -3074,3 +3078,35 @@ def test_browser_perimeter_spoofing(db,delivery_case):
             response=client.post("/session/login",data={"login":"missing","password":"invalid","csrf":csrf},headers={"Origin":"https://evil.invalid","Forwarded":"host=testserver;proto=https","X-Forwarded-Host":"testserver","X-Forwarded-Proto":"https"})
             assert response.status_code==403
             assert client.cookies.get("__Host-gateway_csrf")==csrf
+
+
+def test_browser_http_logout_switch_race(db,delivery_case):
+    from backend.provision_browser import provision
+    from backend.main import create_app
+    from fastapi.testclient import TestClient
+    from threading import Barrier
+    case,_=delivery_case
+    pool,t,foreign,owner,*_=case
+    name="http-race-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            client.get("/login")
+            assert client.post("/session/login",data={"login":name,"password":"long-test-password","csrf":client.cookies.get("__Host-gateway_csrf")},headers={"Origin":"https://testserver"},follow_redirects=False).status_code==303
+            token=client.cookies.get("__Host-gateway_session")
+            csrf=client.cookies.get("__Host-gateway_csrf")
+        headers={"Origin":"https://testserver","Cookie":"__Host-gateway_session="+token+"; __Host-gateway_csrf="+csrf}
+        barrier=Barrier(2)
+        def request(path,data):
+            with TestClient(app,base_url="https://testserver") as client:
+                barrier.wait(timeout=10)
+                return client.post(path,data=data,headers=headers,follow_redirects=False).status_code
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            a=ex.submit(request,"/session/logout",{"csrf":csrf})
+            b=ex.submit(request,"/session/tenant",{"csrf":csrf,"tenant_id":str(t)})
+            assert sorted([a.result(timeout=20),b.result(timeout=20)])==[303,403]
+        with TestClient(app,base_url="https://testserver") as client:
+            response=client.get("/ui",headers=headers,follow_redirects=False)
+            assert response.status_code==303 and response.headers["location"]=="/login"
