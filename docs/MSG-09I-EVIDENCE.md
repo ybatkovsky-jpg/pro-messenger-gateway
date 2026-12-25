@@ -39,3 +39,6 @@ Residual gates: 09A high closure and ingress/revoke/admin-policy concurrency; 09
 
 ## Mock-only RC scope — owner decision 2026-12-25
 No live provider calls. Docker digest/build, real browser/proxy/HTTPS perimeter and live credentials deferred-OPEN for live; not mock-only entry gates. All engineering Critical/High and 09A/C/D/E/G remain mandatory for mock-only acceptance. abe4139 extends restore drill with synthetic encrypted credential, restored decrypt and wrong-key denial; key held in process memory, not proof of independent key escrow recovery. Marker RPO and real pg_restore failure probe execution pending. No new pytest cases; last measured 385/385 on aa6468c. 09A concurrency, 09C multiprocess HTTP, 09D audit/cancellation/revoke/stale, 09E deletion/redaction remain OPEN. Mock-only NO-GO, PR22 draft, no merge/live/prod.
+
+## Pending AI cancellation checkpoint
+26768c689321d571455aad85d20850a1be5584a2 cancels pending AI-approved outbox rows on conversation opt-out/handoff and audits each cancellation. 9facead4059554469f567191912d1c54b9719eee adds opt-out/no-resurrection regression; expected 386 tests, not measured. Processing/claimed sends, global/account policy cancellation, admin/denied audit and HTTP revoke/stale concurrency remain OPEN. No closure of 09A/C/E/G in this checkpoint. Environmental gates deferred-OPEN; mock-only NO-GO.
