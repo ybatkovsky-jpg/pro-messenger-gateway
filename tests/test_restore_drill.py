@@ -34,3 +34,40 @@ def test_restore_failure_cleanup(monkeypatch,tmp_path):
     monkeypatch.setattr(subprocess,"run",fail)
     with pytest.raises(RuntimeError,match="restore failed"):drill.restore_archive(archive,key,"unused",path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("value", ["", "not-hex", "ab"*31, "ab"*33])
+def test_invalid_backup_key_lengths_and_encoding(monkeypatch, value):
+    monkeypatch.setenv("BACKUP_KEY_HEX", value)
+    with pytest.raises(RuntimeError, match="valid backup key required"):
+        drill.backup_key()
+
+
+def test_backup_key_recovery_from_environment(monkeypatch):
+    key = bytes(range(32))
+    monkeypatch.setenv("BACKUP_KEY_HEX", key.hex())
+    assert drill.backup_key() == key
+
+
+def test_restore_success_cleanup(monkeypatch, tmp_path):
+    key = bytes(range(32))
+    nonce = b"n"*12
+    archive = nonce + AESGCM(key).encrypt(
+        nonce, b"synthetic", b"gateway-backup-v1"
+    )
+    path = tmp_path / "plain.dump"
+    calls = []
+
+    def restore(args, **kwargs):
+        calls.append(args)
+        assert args == [
+            "pg_restore", "--exit-on-error", "--single-transaction",
+            "-d", "unused", str(path),
+        ]
+        assert kwargs["check"] is True
+        assert path.read_bytes() == b"synthetic"
+
+    monkeypatch.setattr(subprocess, "run", restore)
+    drill.restore_archive(archive, key, "unused", path)
+    assert len(calls) == 1
+    assert not path.exists()
