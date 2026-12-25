@@ -15,8 +15,8 @@ def start_run(pool,user,tenant,account,conversation,request_key):
     user,tenant,account,conversation,request_key=map(lambda x:UUID(str(x)),(user,tenant,account,conversation,request_key))
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
         if not conn.execute("SELECT lock_ai_policy()").fetchone()[0]:raise AgentDenied("agent disabled")
-        row=conn.execute("""SELECT a.generation FROM channel_account a JOIN conversation c ON c.tenant_id=a.tenant_id AND c.account_id=a.id
-            WHERE a.tenant_id=%s AND a.id=%s AND a.active AND c.id=%s FOR SHARE OF a""",(tenant,account,conversation)).fetchone()
+        row=conn.execute("""SELECT a.generation,c.inbound_revision FROM channel_account a JOIN conversation c ON c.tenant_id=a.tenant_id AND c.account_id=a.id
+            WHERE a.tenant_id=%s AND a.id=%s AND a.active AND c.id=%s FOR SHARE OF a,c""",(tenant,account,conversation)).fetchone()
         if not row:raise AccessDenied("conversation unavailable")
         require_control(conn,tenant,account,conversation)
         conn.execute("SELECT pg_advisory_xact_lock(718202608,hashtext(%s))",(str(tenant),))
@@ -31,8 +31,8 @@ def start_run(pool,user,tenant,account,conversation,request_key):
             WHERE ai_daily_budget.reserved_tokens<=91000 RETURNING reserved_tokens""",(tenant,)).fetchone()
         if not budget:raise AgentDenied("budget exhausted")
         run=uuid4()
-        conn.execute("""INSERT INTO ai_run(tenant_id,id,account_id,conversation_id,actor_id,generation,request_key,status,deadline)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,'running',clock_timestamp()+interval '30 seconds')""",(tenant,run,account,conversation,user,row[0],request_key))
+        conn.execute("""INSERT INTO ai_run(tenant_id,id,account_id,conversation_id,actor_id,generation,request_key,status,deadline,inbound_revision)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'running',clock_timestamp()+interval '30 seconds',%s)""",(tenant,run,account,conversation,user,row[0],request_key,row[1]))
         return run,True
 
 class MockProvider:
