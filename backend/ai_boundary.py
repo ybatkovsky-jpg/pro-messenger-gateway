@@ -1,5 +1,5 @@
 """Fail-closed mock boundary; never passes raw customer text to a provider."""
-from backend.ai_agent import AgentDenied,require_control
+from backend.ai_agent import AgentDenied,require_control,denied_audit
 from backend.auth import _authorized_transaction
 
 SAFE_DRAFT="Спасибо за обращение. Специалист уточнит детали."
@@ -14,6 +14,7 @@ def validate_output(value):
         raise AgentDenied("invalid model output")
     return value
 
+@denied_audit('ai.tool','run','conversation.read')
 def read_tool(pool,user,tenant,account,run,name,args):
     if type(name) is not str or name not in TOOLS or type(args) is not dict or args:
         raise AgentDenied("tool denied")
