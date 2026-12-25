@@ -3321,3 +3321,35 @@ def test_ai_global_account_kill_switches(db,delivery_case):
     with tenant_transaction(pool,t) as conn:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("UPDATE ai_global_control SET enabled=true")
+
+
+def test_ai_concurrent_review_single_decision(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    barrier=Barrier(2)
+    def decide(decision):
+        barrier.wait(timeout=10)
+        try:
+            review(pool,owner,t,account,draft,digest,uuid4(),decision)
+            return decision
+        except AgentDenied:return "denied"
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        a=ex.submit(decide,"approved")
+        b=ex.submit(decide,"rejected")
+        outcomes=[a.result(timeout=20),b.result(timeout=20)]
+    assert outcomes.count("denied")==1
+    winner=next(x for x in outcomes if x!="denied")
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT decision FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchall()==[(winner,)]
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+int(winner=="approved")
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s",(t,draft)).fetchone()==(1,)
