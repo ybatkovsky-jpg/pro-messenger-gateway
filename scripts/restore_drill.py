@@ -20,8 +20,28 @@ def snapshot(dsn):
             result[table]=[count,h.hexdigest()]
         return result
 
+def backup_key():
+    try:
+        key=bytes.fromhex(os.environ["BACKUP_KEY_HEX"])
+        if len(key)!=32:raise ValueError()
+        return key
+    except (KeyError,ValueError):
+        raise RuntimeError("valid backup key required") from None
+
+def restore_archive(encrypted,key,dst,dump):
+    # Authenticate before creating plaintext or invoking PostgreSQL.
+    plaintext=AESGCM(key).decrypt(encrypted[:12],encrypted[12:],b"gateway-backup-v1")
+    dump.write_bytes(plaintext)
+    try:
+        subprocess.run(["pg_restore","--exit-on-error","--single-transaction","-d",dst,str(dump)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        raise RuntimeError("restore failed") from None
+    finally:
+        dump.unlink(missing_ok=True)
+
 def main():
     if os.environ.get("GATEWAY_DISPOSABLE")!="YES":raise RuntimeError("disposable databases required")
+    key=backup_key()
     src,dst=os.environ["BACKUP_SOURCE_DSN"],os.environ["BACKUP_TARGET_DSN"]
     if src==dst:raise RuntimeError("distinct databases required")
     if snapshot(dst):raise RuntimeError("target must be empty")
@@ -31,8 +51,6 @@ def main():
     marker_committed=time.time()
     expected=snapshot(src)
     if not expected:raise RuntimeError("source must contain migrated data")
-    key=bytes.fromhex(os.environ["BACKUP_KEY_HEX"])
-    if len(key)!=32:raise RuntimeError("32-byte backup key required")
     with tempfile.TemporaryDirectory() as tmp:
         dump=Path(tmp)/"source.dump"
         subprocess.run(["pg_dump","-Fc","-f",str(dump),src],check=True)
@@ -48,8 +66,7 @@ def main():
         incident=time.time()
         start=time.monotonic()
         recovered=output.read_bytes()
-        dump.write_bytes(AESGCM(key).decrypt(recovered[:12],recovered[12:],b"gateway-backup-v1"))
-        subprocess.run(["pg_restore","--exit-on-error","-d",dst,str(dump)],check=True)
+        restore_archive(recovered,key,dst,dump)
         assert snapshot(dst)==expected
         with psycopg.connect(dst) as c:
             assert c.execute("SELECT name FROM tenant WHERE id=%s",(marker,)).fetchone()==("synthetic recovery marker",)
