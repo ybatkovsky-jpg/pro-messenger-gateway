@@ -55,6 +55,17 @@ def set_control(pool,user,tenant,account,conversation,*,opt_out=None,handoff=Non
             ON CONFLICT(tenant_id,account_id,conversation_id) DO UPDATE SET
             opted_out=COALESCE(%s,ai_conversation_control.opted_out),
             handed_off=COALESCE(%s,ai_conversation_control.handed_off)""",(tenant,account,conversation,opt_out,handoff,opt_out,handoff))
+        if opt_out is True or handoff is True:
+            # Cancel only AI-approved replies not yet claimed. In-flight HTTP cannot be recalled.
+            cancelled=conn.execute("""UPDATE outbox o SET status='failed',last_error='ai conversation blocked'
+                FROM ai_review v JOIN ai_draft d ON d.tenant_id=v.tenant_id AND d.id=v.draft_id
+                JOIN ai_run r ON r.tenant_id=d.tenant_id AND r.id=d.run_id
+                WHERE o.tenant_id=v.tenant_id AND o.message_id=v.message_id
+                AND o.tenant_id=%s AND r.account_id=%s AND r.conversation_id=%s
+                AND v.decision='approved' AND o.status='pending' RETURNING o.message_id""",
+                (tenant,account,conversation)).fetchall()
+            for (mid,) in cancelled:
+                _append(conn,user,tenant,"queue.process",mid)
         _append(conn,user,tenant,"ai.control",conversation)
         return True
 
