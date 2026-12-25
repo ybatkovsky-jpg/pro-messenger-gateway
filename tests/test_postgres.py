@@ -3027,6 +3027,16 @@ def test_ai_review_http(db,delivery_case):
         conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
         conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
         provision(conn,owner,name,"long-test-password")
+    other_t,other_user,other_account,other_conv=uuid4(),uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'Foreign AI')",(other_t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(other_user,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(other_t,other_user))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','987')",(other_t,other_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'987')",(other_t,other_account,other_conv))
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(other_t,))
+    other_run,_=start_run(pool,other_user,other_t,other_account,other_conv,uuid4())
+    other_draft=mock_draft(pool,other_user,other_t,other_account,other_run,MockProvider())
     run,_=start_run(pool,owner,t,account,conv,uuid4())
     draft=mock_draft(pool,owner,t,account,run,MockProvider())
     with tenant_transaction(pool,t) as conn:
@@ -3044,6 +3054,17 @@ def test_ai_review_http(db,delivery_case):
                 if name=="__Host-gateway_session":assert cookie.has_nonstandard_attr("HttpOnly")
             csrf=client.cookies.get("__Host-gateway_csrf")
             headers={"Origin":"https://testserver","X-CSRF-Token":csrf}
+            foreign_base="/api/v1/ui/ai/"+str(other_account)+"/"
+            response=client.get(foreign_base+"drafts")
+            assert response.status_code in (200,403)
+            assert str(other_draft) not in response.text
+            for op,obj,data in (("approve",other_draft,{"body_hash":"0"*64,"request_key":str(uuid4())}),("reject",other_draft,{"body_hash":"0"*64,"request_key":str(uuid4())}),("edit",other_draft,{"body":"foreign edit"}),("handoff",other_conv,{"enabled":"true"}),("opt-out",other_conv,{"enabled":"true"})):
+                assert client.post(foreign_base+str(obj)+"/"+op,json=data,headers=headers).status_code in (403,409)
+            with tenant_transaction(pool,other_t) as conn:
+                assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(other_t,)).fetchone()==(0,)
+                assert conn.execute("SELECT count(*) FROM ai_draft WHERE tenant_id=%s",(other_t,)).fetchone()==(1,)
+                assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(other_t,)).fetchone()==(0,)
+                assert conn.execute("SELECT opted_out,handed_off FROM ai_conversation_control WHERE tenant_id=%s",(other_t,)).fetchone()==(False,False)
             base="/ui/ai/"+str(account)+"/"
             assert client.get("/ui/ai?account="+str(account)).status_code==200
             assert str(draft) in client.get("/ui/ai?account="+str(account)).text
