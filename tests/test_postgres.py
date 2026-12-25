@@ -3131,3 +3131,56 @@ def test_browser_http_logout_switch_race(db,delivery_case):
         with TestClient(app,base_url="https://testserver") as client:
             response=client.get("/ui",headers=headers,follow_redirects=False)
             assert response.status_code==303 and response.headers["location"]=="/login"
+
+
+def test_max_actual_http_rate(db):
+    import time
+    import httpx
+    from threading import Lock
+    from backend.credentials import Keyring,store
+    from backend.auth import reactive_reply
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_worker import work_max_once
+    t,account,owner=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'MAX rate')",(t,))
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(owner,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(t,owner))
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','99')",(t,account))
+        chats=[uuid4() for _ in range(32)]
+        for n,chat in enumerate(chats,1):
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,chat,str(n)))
+    service=service_identity(db,t)
+    ring=Keyring({1:secrets.token_bytes(32)},1)
+    starts=[]
+    guard=Lock()
+    def handler(req):
+        with guard:
+            starts.append((time.monotonic_ns(),req.url.params["chat_id"]))
+            n=len(starts)
+        assert req.url.host=="platform-api2.max.ru"
+        return httpx.Response(200,json={"message":{"body":{"mid":"rate."+str(n)}}})
+    client=MaxClient(httpx.MockTransport(handler))
+    with ConnectionPool(db[1],min_size=2,max_size=8) as pool:
+        store(pool,owner,t,account,"max",ring,b"test-token")
+        for chat in chats+[chats[0]]*3:
+            reactive_reply(pool,owner,t,account,chat,"rate test",uuid4())
+        deadline=time.monotonic()+90
+        def drain():
+            while time.monotonic()<deadline:
+                work_max_once(pool,service,t,ring,client)
+                with tenant_transaction(pool,t) as conn:
+                    remaining=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND status IN ('pending','processing')",(t,)).fetchone()[0]
+                if not remaining:return
+                time.sleep(.05)
+            pytest.fail("MAX drain deadline")
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futures=[ex.submit(drain) for _ in range(4)]
+            for future in futures:future.result(timeout=100)
+        with tenant_transaction(pool,t) as conn:
+            assert conn.execute("SELECT count(*),count(DISTINCT provider_message_id),max(attempts) FROM outbox WHERE tenant_id=%s AND status='accepted'",(t,)).fetchone()==(35,35,1)
+    assert len(starts)==35
+    for stamp,chat in starts:
+        window=[c for ts,c in starts if stamp<=ts<stamp+1_000_000_000]
+        assert len(window)<=30
+        assert window.count(chat)<=2
