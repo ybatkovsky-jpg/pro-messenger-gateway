@@ -14,10 +14,12 @@ def revoke_account(pool,user,tenant,account,request_key):
           FROM outbox o JOIN message m ON m.tenant_id=o.tenant_id AND m.id=o.message_id
           WHERE a.tenant_id=o.tenant_id AND a.message_id=o.message_id AND a.lease_token=o.lease_token
           AND o.tenant_id=%s AND m.account_id=%s AND o.status='processing'""",(tenant,account))
-        conn.execute("""UPDATE outbox o SET status=CASE WHEN o.status='pending' THEN 'failed' ELSE 'uncertain' END,
+        cancelled=conn.execute("""UPDATE outbox o SET status=CASE WHEN o.status='pending' THEN 'failed' ELSE 'uncertain' END,
           lease_token=NULL,lease_expires_at=NULL FROM message m
           WHERE m.tenant_id=o.tenant_id AND m.id=o.message_id AND o.tenant_id=%s AND m.account_id=%s
-          AND o.status IN ('pending','processing')""",(tenant,account))
+          AND o.status IN ('pending','processing') RETURNING o.message_id,o.status""",(tenant,account)).fetchall()
+        for message_id,status in cancelled:
+            _append(conn,user,tenant,"queue.process",message_id,result="failed",request_id=key)
         for table in ("bitrix_delivery","bitrix_receipt"):
             conn.execute("UPDATE "+table+" d SET status=CASE WHEN d.status='processing' THEN 'uncertain' ELSE 'failed' END,lease_token=NULL,lease_expires_at=NULL FROM message m WHERE m.tenant_id=d.tenant_id AND m.id=d.message_id AND d.tenant_id=%s AND m.account_id=%s AND d.status IN ('blocked','pending','processing')",(tenant,account))
         conn.execute("""UPDATE crm_operation o SET status=CASE WHEN o.status='processing' THEN 'uncertain' ELSE 'failed' END,lease_token=NULL,lease_expires_at=NULL
