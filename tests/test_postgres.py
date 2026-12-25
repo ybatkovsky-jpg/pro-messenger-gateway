@@ -3083,7 +3083,7 @@ def test_ai_review_http(db,delivery_case):
             assert client.post("/api/v1"+base+str(draft)+"/reject",json=data,headers=headers).status_code==409
             run2,_=start_run(pool,owner,t,account,conv,uuid4())
             draft2=mock_draft(pool,owner,t,account,run2,MockProvider())
-            assert client.post("/api/v1"+base+str(draft2)+"/edit",json={"body":"edited synthetic reply"},headers=headers).status_code==200
+            assert client.post("/api/v1"+base+str(draft2)+"/edit",json={"body":"edited synthetic reply"},headers=headers).status_code==201
             with tenant_transaction(pool,t) as conn:
                 edited,edited_hash=conn.execute("SELECT id,body_hash FROM ai_draft WHERE tenant_id=%s AND run_id=%s AND version=2",(t,run2)).fetchone()
                 old_hash=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft2)).fetchone()[0]
