@@ -3826,3 +3826,93 @@ def test_privacy_canary_end_to_end_redaction(db,delivery_case,webhook_case,caplo
     assert pii not in caplog.text and secret not in caplog.text
     for body in bodies:
         assert pii not in body and secret not in body
+
+
+def test_ai_admin_control_audit_and_pending_cancellation(db,delivery_case):
+    """Policy edit is audited by DB trigger; disabling cancels only pending AI replies."""
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        inserted=conn.execute("SELECT id,db_login,control_name,tenant_id,account_id,old_enabled,new_enabled,operation FROM ai_control_audit WHERE tenant_id=%s ORDER BY id DESC LIMIT 1",(t,)).fetchone()
+        assert inserted[1:]==("postgres","ai_policy",t,None,None,True,"INSERT"),inserted
+        before_count=conn.execute("SELECT count(*) FROM ai_control_audit").fetchone()[0]
+        conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+        assert conn.execute("SELECT count(*) FROM ai_control_audit").fetchone()[0]==before_count
+        conv2=uuid4()
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,account,conv2,uuid4().hex))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+    reply,_=review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    run2,_=start_run(pool,owner,t,account,conv2,uuid4())
+    draft2=mock_draft(pool,owner,t,account,run2,MockProvider())
+    with tenant_transaction(pool,t) as conn:
+        digest2=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft2)).fetchone()[0]
+    reply2,_=review(pool,owner,t,account,draft2,digest2,uuid4(),"approved")
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("UPDATE outbox SET status='processing',lease_token=%s,lease_expires_at=now()+interval '5 minutes' WHERE tenant_id=%s AND message_id=%s",(uuid4(),t,reply2))
+        conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+        audit=conn.execute("SELECT id,old_enabled,new_enabled,operation FROM ai_control_audit WHERE tenant_id=%s ORDER BY id DESC LIMIT 1",(t,)).fetchone()
+        assert audit[1:]==(True,False,"UPDATE"),audit
+        assert conn.execute("SELECT status,last_error FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed","ai administrative control disabled")
+        assert conn.execute("SELECT status,lease_token IS NOT NULL FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply2)).fetchone()==("processing",True)
+        assert conn.execute("SELECT audit_id,tenant_id,message_id FROM ai_control_cancellation WHERE tenant_id=%s",(t,)).fetchall()==[(audit[0],t,reply)]
+        conn.execute("UPDATE ai_policy SET enabled=true WHERE tenant_id=%s",(t,))
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply)).fetchone()==("failed",)
+        assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s",(t,)).fetchone()==(1,)
+    for table in ("ai_control_audit","ai_control_cancellation"):
+        with psycopg.connect(db[1]) as rconn:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                rconn.execute("SELECT count(*) FROM "+table)
+            rconn.rollback()
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="append-only"):
+            conn.execute("UPDATE ai_control_audit SET new_enabled=false WHERE id=%s",(audit[0],))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="append-only"):
+            conn.execute("DELETE FROM ai_control_cancellation WHERE tenant_id=%s",(t,))
+
+
+def test_ai_admin_account_and_global_kill_switch_cancel_scoped_pending(db,delivery_case):
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_review import review
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+        second_account=uuid4()
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram',%s)",(t,second_account,uuid4().hex))
+    def pending_reply(acct):
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conv=uuid4()
+            conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,%s)",(t,acct,conv,uuid4().hex))
+        run,_=start_run(pool,owner,t,acct,conv,uuid4())
+        draft=mock_draft(pool,owner,t,acct,run,MockProvider())
+        with tenant_transaction(pool,t) as conn:
+            digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        return review(pool,owner,t,acct,draft,digest,uuid4(),"approved")[0]
+    reply_a=pending_reply(account)
+    reply_b=pending_reply(second_account)
+    try:
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conn.execute("INSERT INTO ai_account_control(tenant_id,account_id,enabled) VALUES (%s,%s,false)",(t,account))
+            row=conn.execute("SELECT id,control_name,tenant_id,account_id,old_enabled,new_enabled,operation FROM ai_control_audit WHERE tenant_id=%s ORDER BY id DESC LIMIT 1",(t,)).fetchone()
+            assert row[1:]==("ai_account_control",t,account,None,False,"INSERT"),row
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply_a)).fetchone()==("failed",)
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply_b)).fetchone()==("pending",)
+            assert conn.execute("SELECT message_id FROM ai_control_cancellation WHERE tenant_id=%s ORDER BY message_id",(t,)).fetchall()==[(reply_a,)]
+            conn.execute("UPDATE ai_global_control SET enabled=false WHERE singleton")
+            grow=conn.execute("SELECT id,control_name,tenant_id,account_id,old_enabled,new_enabled,operation FROM ai_control_audit ORDER BY id DESC LIMIT 1").fetchone()
+            assert grow[1:]==("ai_global_control",None,None,True,False,"UPDATE"),grow
+            assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,reply_b)).fetchone()==("failed",)
+            assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s AND audit_id=%s AND message_id=%s",(t,grow[0],reply_b)).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s AND audit_id=%s",(t,grow[0])).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM ai_control_cancellation WHERE tenant_id=%s",(t,)).fetchone()==(2,)
+    finally:
+        with psycopg.connect(db[0],autocommit=True) as conn:
+            conn.execute("UPDATE ai_global_control SET enabled=true WHERE singleton")
+            conn.execute("DELETE FROM ai_account_control WHERE tenant_id=%s AND account_id=%s",(t,account))
