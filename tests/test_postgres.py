@@ -3402,7 +3402,8 @@ def test_ai_global_account_kill_switches(db,delivery_case):
     with psycopg.connect(db[0]) as conn:
         assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==before
         assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()==(0,)
-        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action IN ('ai.start','ai.draft')",(t,)).fetchone()==(2,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action IN ('ai.start','ai.draft') AND result='success'",(t,)).fetchone()==(2,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action IN ('ai.start','ai.draft') AND result='denied'",(t,)).fetchone()==(2,)
     with tenant_transaction(pool,t) as conn:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("UPDATE ai_global_control SET enabled=true")
@@ -3437,7 +3438,8 @@ def test_ai_concurrent_review_single_decision(db,delivery_case):
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT decision FROM ai_review WHERE tenant_id=%s AND draft_id=%s",(t,draft)).fetchall()==[(winner,)]
         assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()[0]==before+int(winner=="approved")
-        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s",(t,draft)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s AND result='success'",(t,draft)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM audit_event WHERE tenant_id=%s AND action='ai.review' AND target_id=%s AND result='denied'",(t,draft)).fetchone()==(1,)
 
 
 def test_ai_pending_reply_cancel_on_opt_out(db,delivery_case):
