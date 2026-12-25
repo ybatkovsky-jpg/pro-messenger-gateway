@@ -13,3 +13,6 @@ Run load smoke: python -m scripts.load_ingress --count 30 --interval 0.1. Full: 
 ## Owner smoke evidence
 Harness 57eca74; owner reports 30 messages at 0.1s interval, elapsed 2.922s, response p95 16ms, scheduled p95 28ms, lag p95 25ms, drain 0.25s, loss=0, duplicates=0. Smoke PASS only; exact execution HEAD not supplied. Full 9000/900s OPEN. Push CI 51693773519 on dffdc5e47fd6c4b50e8a46662af50b763f5cb84a independently verified success.
 09G d08c81e: synthetic committed marker, marker RPO, four core FORCE RLS flags, encrypted output 0600/fsync. Run pending; credential recovery and runtime isolation tests open. 09H 19550f0: build rejects tag-only base; actual registry digest/build not verified. All remaining gates unchanged. NO-GO.
+
+## Restore smoke owner evidence
+Owner reports two disposable PG16, 26 migrations, 39 tables, integrity match, RTO 1.313s, snapshot age 0.030s, encrypted backup; synthetic smoke PASS. Fix 1e5ea49 passes conninfo to pg_dump argv. Marker RPO not reported. 03b2d82 adds atomic restore and early key validation; 4eeba24 adds five negative tests (execution pending). 7102e0e adds Docker digest resolution/build/health smoke runner; execution pending. Run python -m pytest -v tests/test_restore_drill.py and python -m scripts.package_smoke on Docker host. Full 09F running per owner, no result yet. NO-GO; no live/prod/LLM/WA.
