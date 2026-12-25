@@ -27,3 +27,14 @@ Critical candidates: cross-tenant access, credential disclosure, unauthorized se
 
 ## Evidence checkpoint
 HEAD 10d9e04c986da1d260de44873262d904ccbc239c: owner local full PG16 372/372; independently verified push CI 51688762955 success. Draft PR #22. SEC-09-01 e84f3b4, SEC-09-02 588432e, SEC-09-05 eb78909, SEC-09-04 migration025 fb40eaa and call-site updates implemented, targeted negatives pending. SEC-09-03 implementation pending. No finding CLOSED solely from full regression. Merge HOLD.
+
+## Finding disposition — 2026-12-25
+Tested SHA aa6468ceba9a813c5f961a650ef1020b39f8f29a, owner PG16 385/385, push CI 51699552006 and PR CI 51699560068 success.
+| Finding | Code evidence | Test evidence | Disposition |
+|---|---|---|---|
+| SEC-09-01 | e84f3b4 require_control before tool counter | ed2aede test_ai_context_and_control_fences | targeted defect fixed; broader concurrency open |
+| SEC-09-02 | 588432e durable handoff control | ed2aede handoff regression | targeted defect fixed; broader concurrency open |
+| SEC-09-03 | b082320 / bfc262d / 9aeee73 inbound revision and approval fence | ed2aede stale inbound; 17c77e2 concurrent review | OPEN High: concurrent ingress/revoke/policy not established |
+| SEC-09-04 | fb40eaa migration025 and lock_ai_policy | ed2aede runtime UPDATE denial | targeted privilege defect fixed; privileged policy concurrency open |
+| SEC-09-05 | eb78909 NUL validation | ed2aede NUL negative | targeted defect fixed |
+No overall security closure. Administrative audit, queued send cancellation and all environmental carryover remain mandatory. No GO.
