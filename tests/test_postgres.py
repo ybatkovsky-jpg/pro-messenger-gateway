@@ -3221,3 +3221,22 @@ def test_ai_context_and_control_fences(db,delivery_case,monkeypatch):
     with pytest.raises(AgentDenied):start_run(pool,owner,t,account,conv,uuid4())
     with tenant_transaction(pool,t) as conn:
         assert conn.execute("SELECT handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s",(t,account,conv)).fetchone()==(True,)
+
+
+def test_credential_privacy_canary(db,delivery_case,caplog):
+    from backend.credentials import store,load,Keyring,CredentialError
+    from backend.audit import read
+    case,_=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    marker="SECRET-CANARY-"+uuid4().hex
+    store(pool,owner,t,account,"telegram",ring,marker.encode())
+    assert load(pool,service,t,account,"telegram",ring)==marker.encode()
+    wrong=Keyring({ring.current:secrets.token_bytes(32)},ring.current)
+    with pytest.raises(CredentialError) as err:
+        load(pool,service,t,account,"telegram",wrong)
+    with tenant_transaction(pool,t) as conn:
+        row=conn.execute("SELECT nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s",(t,account)).fetchone()
+        assert marker.encode() not in bytes(row[0])+bytes(row[1])
+    assert marker not in str(err.value)
+    assert marker not in repr(read(pool,owner,t))
+    assert marker not in caplog.text
