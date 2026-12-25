@@ -3184,3 +3184,40 @@ def test_max_actual_http_rate(db):
         window=[c for ts,c in starts if stamp<=ts<stamp+1_000_000_000]
         assert len(window)<=30
         assert window.count(chat)<=2
+
+
+def test_ai_context_and_control_fences(db,delivery_case,monkeypatch):
+    from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
+    from backend.ai_boundary import read_tool
+    from backend.ai_review import review,set_control,edit_draft
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    for flag in ("opt_out","handoff"):
+        set_control(pool,owner,t,account,conv,**{flag:True})
+        with pytest.raises(AgentDenied):read_tool(pool,owner,t,account,run,"current_conversation",{})
+        set_control(pool,owner,t,account,conv,**{flag:False})
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT tool_calls FROM ai_run WHERE tenant_id=%s AND id=%s",(t,run)).fetchone()==(0,)
+    draft=mock_draft(pool,owner,t,account,run,MockProvider())
+    with pytest.raises(AgentDenied):edit_draft(pool,owner,t,account,draft,"bad\x00text")
+    with tenant_transaction(pool,t) as conn:
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(t,draft)).fetchone()[0]
+        before=conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound',%s,'new context')",(t,account,conv,uuid4(),str(uuid4())))
+    with pytest.raises(AgentDenied):review(pool,owner,t,account,draft,digest,uuid4(),"approved")
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s",(t,)).fetchone()==before
+        assert conn.execute("SELECT count(*) FROM ai_review WHERE tenant_id=%s",(t,)).fetchone()==(0,)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with tenant_transaction(pool,t) as conn:
+            conn.execute("UPDATE ai_policy SET enabled=false WHERE tenant_id=%s",(t,))
+    run,_=start_run(pool,owner,t,account,conv,uuid4())
+    monkeypatch.setattr(MockProvider,"draft",lambda self:{"action":"handoff","body":None})
+    assert mock_draft(pool,owner,t,account,run,MockProvider()) is None
+    with pytest.raises(AgentDenied):start_run(pool,owner,t,account,conv,uuid4())
+    with tenant_transaction(pool,t) as conn:
+        assert conn.execute("SELECT handed_off FROM ai_conversation_control WHERE tenant_id=%s AND account_id=%s AND conversation_id=%s",(t,account,conv)).fetchone()==(True,)
