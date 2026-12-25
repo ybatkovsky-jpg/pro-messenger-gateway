@@ -5,6 +5,7 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from backend.credentials import Keyring, CredentialError
 
 def snapshot(dsn):
     with psycopg.connect(dsn) as c:
@@ -45,9 +46,14 @@ def main():
     src,dst=os.environ["BACKUP_SOURCE_DSN"],os.environ["BACKUP_TARGET_DSN"]
     if src==dst:raise RuntimeError("distinct databases required")
     if snapshot(dst):raise RuntimeError("target must be empty")
-    marker=uuid4()
+    marker, account = uuid4(), uuid4()
+    credential_key = os.urandom(32)
+    synthetic = os.urandom(32)
+    envelope = Keyring({1:credential_key},1).encrypt(marker,account,'telegram',synthetic)
     with psycopg.connect(src) as c:
         c.execute("INSERT INTO tenant(id,name) VALUES (%s,'synthetic recovery marker')",(marker,))
+        c.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram',%s)",(marker,account,str(account)))
+        c.execute("INSERT INTO encrypted_credential(tenant_id,account_id,provider,key_version,nonce,ciphertext) VALUES (%s,%s,'telegram',%s,%s,%s)",(marker,account,*envelope))
     marker_committed=time.time()
     expected=snapshot(src)
     if not expected:raise RuntimeError("source must contain migrated data")
@@ -71,8 +77,17 @@ def main():
         with psycopg.connect(dst) as c:
             assert c.execute("SELECT name FROM tenant WHERE id=%s",(marker,)).fetchone()==("synthetic recovery marker",)
             assert c.execute("SELECT count(*) FROM pg_class WHERE relname IN ('tenant','message','outbox','inbox_event') AND relrowsecurity AND relforcerowsecurity").fetchone()==(4,)
+            row=c.execute("SELECT key_version,nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s AND provider='telegram'",(marker,account)).fetchone()
+            if Keyring({1:credential_key},1).decrypt(marker,account,'telegram',*row)!=synthetic:
+                raise RuntimeError("credential recovery mismatch")
+            try:
+                Keyring({1:os.urandom(32)},1).decrypt(marker,account,'telegram',*row)
+            except CredentialError:
+                pass
+            else:
+                raise RuntimeError("wrong credential key accepted")
         rto=time.monotonic()-start
         rpo=incident-marker_committed
-        print(json.dumps({"tables":len(expected),"integrity":"match","backup_sha256":hashlib.sha256(encrypted).hexdigest(),"rto_s":rto,"marker_rpo_s":rpo,"snapshot_age_s":incident-backup_time}))
+        print(json.dumps({"tables":len(expected),"integrity":"match","synthetic_key_recovery":"match","wrong_credential_key":"denied","backup_sha256":hashlib.sha256(encrypted).hexdigest(),"rto_s":rto,"marker_rpo_s":rpo,"snapshot_age_s":incident-backup_time}))
         assert rto<=14400 and rpo<=86400
 if __name__=="__main__":main()
