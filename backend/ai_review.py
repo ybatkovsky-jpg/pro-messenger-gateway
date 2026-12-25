@@ -4,7 +4,9 @@ from uuid import UUID,uuid4
 from backend.auth import _authorized_transaction
 from backend.ai_agent import AgentDenied
 from backend.audit import _append
+from backend.ai_agent import denied_audit
 
+@denied_audit('ai.review','draft','message.send')
 def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
     user,tenant,account,draft,request_key=map(lambda x:UUID(str(x)),(user,tenant,account,draft,request_key))
     if decision not in ("approved","rejected"):raise AgentDenied("invalid decision")
@@ -42,6 +44,7 @@ def review(pool,user,tenant,account,draft,body_hash,request_key,decision):
         return mid,True
 
 
+@denied_audit('ai.control','conversation','message.send')
 def set_control(pool,user,tenant,account,conversation,*,opt_out=None,handoff=None):
     if (opt_out is None and handoff is None) or any(v is not None and type(v) is not bool for v in (opt_out,handoff)):
         raise AgentDenied("invalid control")
@@ -70,6 +73,7 @@ def set_control(pool,user,tenant,account,conversation,*,opt_out=None,handoff=Non
         return True
 
 
+@denied_audit('ai.edit','draft','message.send')
 def edit_draft(pool,user,tenant,account,draft,body):
     if type(body) is not str or not body.strip() or len(body)>4096 or "\x00" in body:raise AgentDenied("invalid draft")
     with _authorized_transaction(pool,user,tenant,"message.send",account) as conn:
