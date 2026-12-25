@@ -45,7 +45,7 @@ def db():
                 return migrate(dsn, Path("migrations"))
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [executor.submit(run) for _ in range(2)]
-                assert sorted(f.result(timeout=60) for f in futures) == [0, 28]
+                assert sorted(f.result(timeout=60) for f in futures) == [0, 29]
             admin.execute(sql.SQL("CREATE ROLE {} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD {} IN ROLE gateway_runtime").format(sql.Identifier(login), sql.Literal(password)))
             try:
                 yield dsn, make_conninfo(dsn, user=login, password=password), login
@@ -71,7 +71,7 @@ def seeded(db):
 def test_concurrent_migrate_and_repeat(db):
     assert migrate(db[0], Path("migrations")) == 0
     with psycopg.connect(db[0]) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 28
+        assert conn.execute("SELECT count(*) FROM schema_history").fetchone()[0] == 29
 
 def test_rollback_and_checksum(db,tmp_path):
     p=tmp_path/"028_failure.sql"
@@ -2959,7 +2959,7 @@ def test_max_concurrent_claim_finish(db):
 
 def test_ai_budget_draft_only(db):
     from backend.ai_agent import start_run,mock_draft,MockProvider,AgentDenied
-    from backend.ai_boundary import read_tool
+    from backend.ai_boundary import read_tool,SAFE_DRAFT
     t,account,chat,owner=uuid4(),uuid4(),uuid4(),uuid4()
     with psycopg.connect(db[0]) as conn:
         conn.execute("INSERT INTO tenant VALUES (%s,'AI test')",(t,))
@@ -3634,3 +3634,195 @@ def test_ai_concurrent_approve_vs_opt_out(db,delivery_case):
             else:
                 assert approval[1]=="conversation blocked",approval
                 assert conn.execute("SELECT count(*) FROM outbox WHERE tenant_id=%s AND message_id IN (SELECT message_id FROM ai_review WHERE tenant_id=%s AND message_id IS NOT NULL AND draft_id=%s)",(t,t,draft)).fetchone()==(0,)
+
+
+def test_privacy_tenant_deletion_ledger_and_isolation(db,delivery_case):
+    """Tenant erasure removes every tenant-owned row, preserves the survivor and the ledger."""
+    import json
+    from backend import privacy
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    other_t=uuid4()
+    with psycopg.connect(db[0],autocommit=True) as conn:
+        conn.execute("INSERT INTO tenant VALUES (%s,'privacy survivor')",(other_t,))
+        other_account,other_conv,other_mid=uuid4(),uuid4(),uuid4()
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','privacy-other')",(other_t,other_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'privacy-other')",(other_t,other_account,other_conv))
+        conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound','privacy-other','survivor body')",(other_t,other_account,other_conv,other_mid))
+        before=privacy.tenant_table_counts(conn,t)
+        survivor=privacy.tenant_table_counts(conn,other_t)
+        assert len(before)>=8
+        assert {"tenant","channel_account","conversation","message","membership","audit_event","bitrix_installation","bitrix_line","bitrix_delivery"}<=set(before)
+        assert privacy.tenant_table_counts(conn,t)==before,"preview must not change anything"
+        preview=privacy.retention_preview(conn)
+        assert preview["auto_delete"] is False
+        assert set(preview["eligible"])=={"inbox_event","message","ai_draft","audit_event"}
+        assert all(isinstance(v,int) for v in preview["eligible"].values())
+        request_key=uuid4()
+        with conn.transaction():
+            result=privacy.delete_tenant(conn,t,request_key,"synthetic privacy deletion evidence")
+        assert result["already_recorded"] is False
+        assert result["counts"]==before and result["total_rows"]==sum(before.values())
+        assert privacy.tenant_table_counts(conn,t)=={}
+        assert privacy.tenant_table_counts(conn,other_t)==survivor
+        row=conn.execute("SELECT id,tenant_id,reason,counts,total_rows FROM privacy_deletion_ledger WHERE request_key=%s",(request_key,)).fetchone()
+        assert row[0]==result["ledger_id"] and row[1]==t and row[3]==before and row[4]==result["total_rows"]
+        replay=privacy.delete_tenant(conn,t,request_key,"synthetic privacy deletion evidence")
+        assert replay["already_recorded"] is True and replay["ledger_id"]==result["ledger_id"]
+        with pytest.raises(privacy.PrivacyError,match="another tenant"):
+            privacy.delete_tenant(conn,other_t,request_key,"conflict")
+        assert privacy.tenant_table_counts(conn,other_t)==survivor
+        for statement in ("UPDATE privacy_deletion_ledger SET reason='changed' WHERE request_key=%s",
+                          "DELETE FROM privacy_deletion_ledger WHERE request_key=%s"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege,match="append-only"):
+                with conn.transaction():
+                    conn.execute(statement,(request_key,))
+        exported=privacy.export_ledger(conn)
+        assert [e["request_key"] for e in exported if e["request_key"]==str(request_key)]==[str(request_key)]
+        json.dumps(exported)
+    with psycopg.connect(db[1]) as rconn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            rconn.execute("SELECT count(*) FROM privacy_deletion_ledger")
+        rconn.rollback()
+
+
+def test_privacy_reapply_ledger_after_simulated_restore(db):
+    """A restored pre-deletion database is erased again by replaying the external ledger."""
+    from backend import privacy
+    name="gateway_privacy_"+uuid4().hex
+    with psycopg.connect(DSN,autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            dsn=make_conninfo(DSN,dbname=name)
+            assert migrate(dsn,Path("migrations"))==29
+            t,account,conv,mid=uuid4(),uuid4(),uuid4(),uuid4()
+            with psycopg.connect(dsn,autocommit=True) as conn:
+                conn.execute("INSERT INTO tenant VALUES (%s,'restored backup')",(t,))
+                conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'telegram','restored')",(t,account))
+                conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'restored')",(t,account,conv))
+                conn.execute("INSERT INTO message(tenant_id,account_id,conversation_id,id,direction,idempotency_key,body) VALUES (%s,%s,%s,%s,'inbound','restored','restored body')",(t,account,conv,mid))
+                before=privacy.tenant_table_counts(conn,t)
+                assert set(before)=={"tenant","channel_account","conversation","message"}
+                ledger_id,request_key=uuid4(),uuid4()
+                entries=[{"id":str(ledger_id),"tenant_id":str(t),"request_key":str(request_key),"reason":"reapply after restore","counts":{},"total_rows":0}]
+                with conn.transaction():
+                    results=privacy.reapply_ledger(conn,entries)
+                assert results[0]["already_recorded"] is False and results[0]["ledger_id"]==ledger_id
+                assert results[0]["counts"]==before
+                assert privacy.tenant_table_counts(conn,t)=={}
+                exported=privacy.export_ledger(conn)
+                assert exported[0]["id"]==str(ledger_id) and exported[0]["tenant_id"]==str(t)
+                with conn.transaction():
+                    again=privacy.reapply_ledger(conn,entries)
+                assert again[0]["already_recorded"] is True
+                assert len(privacy.export_ledger(conn))==1
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def test_privacy_canary_end_to_end_redaction(db,delivery_case,webhook_case,caplog):
+    """Synthetic PII/secret markers must not leak through errors, logs, audit or mock HTTP."""
+    import json
+    import logging
+    import httpx
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.credentials import Keyring,store,load,CredentialError
+    from backend.connectors.telegram import TelegramClient,work_telegram_once
+    from backend.connectors.telegram_ingress import process_pending_telegram
+    from backend.connectors.max import MaxClient
+    from backend.connectors.max_worker import work_max_once
+    from backend.auth import send_message
+    from backend.ai_agent import start_run,mock_draft,MockProvider
+    from backend.ai_boundary import read_tool,SAFE_DRAFT
+    from backend.ai_review import review,AgentDenied
+    from backend.provision_browser import provision
+    case,mid=delivery_case
+    pool,t,foreign,owner,service,ring,auth,make,i,account,binding=case
+    pool_w,tw,aw,userw,iw,secretw,payloadw,appw=webhook_case
+    pii="PII-CANARY-"+uuid4().hex
+    secret="SECRET-CANARY-"+uuid4().hex
+    bodies=[]
+    caplog.set_level(logging.DEBUG)
+    # 1. Telegram webhook: wrong secret is rejected without echoing either marker.
+    with TestClient(appw) as web:
+        bad=json.loads(json.dumps(payloadw))
+        bad["message"]["text"]=pii
+        response=web.post(f"/v1/webhooks/telegram/{iw}",json=bad,headers={"X-Telegram-Bot-Api-Secret-Token":secret})
+        bodies.append(response.text)
+        assert response.status_code==403 and pii not in response.text and secret not in response.text
+        response=web.post(f"/v1/webhooks/telegram/{iw}",json=bad,headers={"X-Telegram-Bot-Api-Secret-Token":secretw})
+        bodies.append(response.text)
+        assert response.status_code==200
+    assert process_pending_telegram(pool_w,userw,tw)
+    # 2. AI tools expose metadata only, never raw message text.
+    ai_user=uuid4()
+    with psycopg.connect(db[0]) as conn:
+        tw_conv=conn.execute("SELECT id FROM conversation WHERE tenant_id=%s",(tw,)).fetchone()[0]
+        conn.execute("INSERT INTO app_user VALUES (%s,true)",(ai_user,))
+        conn.execute("INSERT INTO membership VALUES (%s,%s,'owner',true)",(tw,ai_user))
+        conn.execute("INSERT INTO ai_policy VALUES (%s,true)",(tw,))
+    run,_=start_run(pool_w,ai_user,tw,aw,tw_conv,uuid4())
+    assert pii not in json.dumps(read_tool(pool_w,ai_user,tw,aw,run,"current_conversation",{}))
+    draft=mock_draft(pool_w,ai_user,tw,aw,run,MockProvider())
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT body FROM ai_draft WHERE tenant_id=%s AND id=%s",(tw,draft)).fetchone()==(SAFE_DRAFT,)
+        digest=conn.execute("SELECT body_hash FROM ai_draft WHERE tenant_id=%s AND id=%s",(tw,draft)).fetchone()[0]
+    with pytest.raises(AgentDenied) as denied:
+        review(pool_w,ai_user,tw,aw,draft,digest,uuid4(),"bogus "+pii)
+    assert pii not in str(denied.value)
+    # 3. Credential failures never echo plaintext; ciphertext has no marker.
+    token=("123:"+secret).encode()
+    store(pool,owner,t,account,"telegram",ring,token)
+    wrong=Keyring({ring.current:secrets.token_bytes(32)},ring.current)
+    with pytest.raises(CredentialError) as badkey:
+        load(pool,service,t,account,"telegram",wrong)
+    assert secret not in str(badkey.value)
+    with psycopg.connect(db[0]) as conn:
+        nonce,ciphertext=conn.execute("SELECT nonce,ciphertext FROM encrypted_credential WHERE tenant_id=%s AND account_id=%s AND provider='telegram'",(t,account)).fetchone()
+        assert secret.encode() not in bytes(nonce)+bytes(ciphertext)
+    # 4. Telegram and MAX mock HTTP errors echoing markers are never stored or logged.
+    with psycopg.connect(db[0]) as conn:
+        conv=conn.execute("SELECT conversation_id FROM message WHERE tenant_id=%s AND id=%s",(t,mid)).fetchone()[0]
+    tg_mid=send_message(pool,owner,t,account,conv,"body "+pii,uuid4())
+    def telegram_error(request):
+        return httpx.Response(500,json={"ok":False,"description":secret+" "+pii})
+    assert work_telegram_once(pool,service,t,ring,TelegramClient(httpx.MockTransport(telegram_error)))
+    max_account,max_conv,max_mid=uuid4(),uuid4(),uuid4()
+    with psycopg.connect(db[0]) as conn:
+        conn.execute("INSERT INTO channel_account(tenant_id,id,provider,external_id) VALUES (%s,%s,'max','canary-max')",(t,max_account))
+        conn.execute("INSERT INTO conversation(tenant_id,account_id,id,external_chat_id) VALUES (%s,%s,%s,'777')",(t,max_account,max_conv))
+    store(pool,owner,t,max_account,"max",ring,secret.encode())
+    max_mid=send_message(pool,owner,t,max_account,max_conv,"body "+pii,uuid4())
+    def max_error(request):
+        assert request.url.host=="platform-api2.max.ru"
+        return httpx.Response(401,json={"error":secret,"detail":pii})
+    assert work_max_once(pool,service,t,ring,MaxClient(httpx.MockTransport(max_error)))
+    with psycopg.connect(db[0]) as conn:
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,tg_mid)).fetchone()[0] in ("pending","uncertain")
+        assert conn.execute("SELECT status FROM outbox WHERE tenant_id=%s AND message_id=%s",(t,max_mid)).fetchone()==("failed",)
+        for (error,) in conn.execute("SELECT last_error FROM outbox WHERE tenant_id=%s",(t,)).fetchall():
+            if error: assert pii not in error and secret not in error
+    # 5. Browser login errors are generic; responses/logs do not echo submitted values.
+    name="canary-"+owner.hex
+    with psycopg.connect(db[0]) as conn:
+        provision(conn,owner,name,"long-test-password")
+    with browser_login_pool(db) as browser:
+        app=create_app(browser_config=(browser,pool,"https://testserver",secrets.token_bytes(32)))
+        with TestClient(app,base_url="https://testserver") as client:
+            assert client.get("/login").status_code==200
+            csrf=client.cookies.get("__Host-gateway_csrf")
+            for login,password in ((pii,secret),(name,secret)):
+                response=client.post("/session/login",data={"login":login,"password":password,"csrf":csrf},
+                                     headers={"Origin":"https://testserver"},follow_redirects=False)
+                bodies.append(response.text)
+                assert response.status_code==403 and pii not in response.text and secret not in response.text
+    # 6. Audit log rows and captured logs contain none of the canary values.
+    with psycopg.connect(db[0]) as conn:
+        for (row,) in conn.execute("SELECT row_to_json(a)::text FROM audit_event a WHERE tenant_id IN (%s,%s)",(t,tw)).fetchall():
+            assert pii not in row and secret not in row
+        for (row,) in conn.execute("SELECT row_to_json(a)::text FROM ai_control_audit a WHERE tenant_id IN (%s,%s)",(t,tw)).fetchall():
+            assert pii not in row and secret not in row
+    assert pii not in caplog.text and secret not in caplog.text
+    for body in bodies:
+        assert pii not in body and secret not in body
